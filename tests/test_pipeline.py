@@ -1,0 +1,175 @@
+"""Sanity tests for YOHO v0.3 biomechanics (6 scores incl. CoM torque), sanity gate, & notebook validity."""
+
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+import sys
+
+import numpy as np
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PROJECT_ROOT))
+
+from src.ergonomics import (
+    check_hand_skeleton_sanity,
+    compute_com_balance_score,
+    evaluate_hand_ergonomics,
+    normalize_hand_3d,
+)
+
+
+def _build_finger_chain(
+    mcp: np.ndarray,
+    base_dir: np.ndarray,
+    palmar_dir: np.ndarray,
+    lengths: tuple[float, float, float],
+    flex_deg: tuple[float, float, float],
+) -> list[np.ndarray]:
+    pts = [mcp.copy()]
+    cur_dir = base_dir / np.linalg.norm(base_dir)
+    axis = np.cross(cur_dir, palmar_dir)
+    axis_norm = np.linalg.norm(axis)
+    axis = axis / axis_norm if axis_norm > 1e-6 else np.array([1.0, 0.0, 0.0])
+
+    def rotate_around(vec: np.ndarray, k: np.ndarray, deg: float) -> np.ndarray:
+        rad = math.radians(deg)
+        c, s = math.cos(rad), math.sin(rad)
+        return vec * c + np.cross(k, vec) * s + k * np.dot(k, vec) * (1.0 - c)
+
+    for length, deg in zip(lengths, flex_deg):
+        cur_dir = rotate_around(cur_dir, axis, deg)
+        cur_dir = cur_dir / np.linalg.norm(cur_dir)
+        pts.append(pts[-1] + cur_dir * length)
+    return pts
+
+
+def make_synthetic_right_hand(
+    finger_flex: list[tuple[float, float, float]],
+    finger_splay_deg: list[float],
+    thumb_abd_deg: float = 32.0,
+    thumb_mcp_flex: float = 25.0,
+    thumb_ip_flex: float = 20.0,
+    thumb_cross_palm: float = 0.0,
+) -> np.ndarray:
+    pts = np.zeros((21, 3), dtype=np.float64)
+    palmar = np.array([0.0, 0.0, -1.0])
+    mcps = [
+        np.array([-0.028, 0.088, 0.000]),
+        np.array([-0.005, 0.092, 0.000]),
+        np.array([0.017,  0.088, 0.000]),
+        np.array([0.036,  0.080, 0.000]),
+    ]
+    lengths = [
+        (0.040, 0.024, 0.018),
+        (0.044, 0.027, 0.019),
+        (0.041, 0.025, 0.018),
+        (0.032, 0.019, 0.016),
+    ]
+    starts = [5, 9, 13, 17]
+    for i in range(4):
+        splay_rad = math.radians(finger_splay_deg[i])
+        base_dir = np.array([math.sin(splay_rad), math.cos(splay_rad), 0.0])
+        chain = _build_finger_chain(mcps[i], base_dir, palmar, lengths[i], finger_flex[i])
+        for k, pt in enumerate(chain):
+            pts[starts[i] + k] = pt
+
+    pts[1] = np.array([-0.026, 0.025, -0.008])
+    abd_rad = math.radians(thumb_abd_deg)
+    meta_dir = np.array([-math.sin(abd_rad), math.cos(abd_rad), -0.25])
+    meta_dir /= np.linalg.norm(meta_dir)
+    pts[2] = pts[1] + meta_dir * 0.042
+
+    thumb_inward = np.array([0.65, 0.0, -0.75])
+    thumb_inward /= np.linalg.norm(thumb_inward)
+    t_chain = _build_finger_chain(
+        pts[2], meta_dir, thumb_inward,
+        lengths=(0.032, 0.026, 0.001),
+        flex_deg=(thumb_mcp_flex, thumb_ip_flex, 0.0),
+    )
+    pts[3] = t_chain[1]
+    pts[4] = t_chain[2] + np.array([thumb_cross_palm, 0.0, 0.0])
+    return pts
+
+
+def test_biomechanics_and_com_balance() -> None:
+    neutral = make_synthetic_right_hand(
+        finger_flex=[(30, 38, 22), (32, 40, 24), (34, 42, 24), (36, 42, 22)],
+        finger_splay_deg=[-8, -2, 4, 10],
+        thumb_abd_deg=34.0,
+        thumb_mcp_flex=24.0,
+        thumb_ip_flex=20.0,
+    )
+    wide_phone_stretch = make_synthetic_right_hand(
+        finger_flex=[(22, 28, 15), (24, 30, 15), (25, 30, 15), (70, 75, 45)],
+        finger_splay_deg=[-32, -8, 18, 45],
+        thumb_abd_deg=72.0,
+        thumb_mcp_flex=12.0,
+        thumb_ip_flex=5.0,
+        thumb_cross_palm=0.065,
+    )
+    hyper_extended = make_synthetic_right_hand(
+        finger_flex=[(-28, -20, -12), (-28, -20, -10), (-28, -20, -10), (-30, -20, -12)],
+        finger_splay_deg=[-25, -5, 15, 38],
+        thumb_abd_deg=78.0,
+        thumb_mcp_flex=-18.0,
+        thumb_ip_flex=-15.0,
+    )
+
+    # Test CoM torque balance across centered, mid-low, and bottom-heavy holds
+    com_mid = compute_com_balance_score(0.08, width_ratio=0.95)       # Balanced middle hold
+    com_low = compute_com_balance_score(0.22, width_ratio=0.95)       # Slight lower hold
+    com_bottom = compute_com_balance_score(0.40, width_ratio=0.95)    # Hand shifted to very bottom
+    print(f"CoM Balance -> centered={com_mid:.2f}, mid-low={com_low:.2f}, bottom-heavy={com_bottom:.2f}")
+    assert com_mid >= 9.0
+    assert 7.0 <= com_low < com_mid
+    assert com_bottom <= 4.5
+
+    ev_mid = evaluate_hand_ergonomics(neutral, com_balance=com_mid)
+    ev_low = evaluate_hand_ergonomics(neutral, com_balance=com_low)
+    ev_bot = evaluate_hand_ergonomics(neutral, com_balance=com_bottom)
+    print(f"Simulated centered={ev_mid.overall:.2f} | mid-low={ev_low.overall:.2f} | bottom-heavy={ev_bot.overall:.2f}")
+    assert ev_mid.overall > ev_low.overall > ev_bot.overall
+    assert ev_bot.overall <= 6.2
+
+    # Sanity gate checks
+    ok_n, r_n = check_hand_skeleton_sanity(neutral, handedness="right")
+    assert ok_n, f"Neutral hand failed sanity gate: {r_n}"
+    left_neutral = neutral.copy()
+    left_neutral[:, 0] *= -1
+    ok_l, r_l = check_hand_skeleton_sanity(left_neutral, handedness="left")
+    assert ok_l, f"Left neutral hand failed sanity gate: {r_l}"
+    ok_h, r_h = check_hand_skeleton_sanity(hyper_extended, handedness="right")
+    assert not ok_h, "Severely Z-flipped hyper-extended skeleton should fail sanity gate"
+
+    # Rigid transform & scale invariance
+    theta = math.radians(53.0)
+    rot_y = np.array([
+        [math.cos(theta), 0.0, math.sin(theta)],
+        [0.0, 1.0, 0.0],
+        [-math.sin(theta), 0.0, math.cos(theta)],
+    ])
+    transformed = (neutral @ rot_y.T) * 2.7 + np.array([1.2, -0.5, 3.4])
+    ev_t = evaluate_hand_ergonomics(transformed, com_balance=com_mid)
+    assert np.allclose(ev_mid.as_score_vector(), ev_t.as_score_vector(), atol=1e-2)
+
+    ev_stretch = evaluate_hand_ergonomics(wide_phone_stretch)
+    assert ev_stretch.overall < 6.5
+
+    normed = normalize_hand_3d(neutral)
+    assert np.allclose(normed[0], 0.0, atol=1e-6)
+    assert abs(np.linalg.norm(normed[9]) - 1.0) < 1e-5
+    print("[PASS] YOHO v0.3 Biomechanics, CoM balance, Sanity Gate & SE(3) tests passed!")
+
+
+def test_notebook_json_valid() -> None:
+    nb_path = PROJECT_ROOT / "colab_train_and_demo.ipynb"
+    data = json.loads(nb_path.read_text(encoding="utf-8"))
+    assert "cells" in data and len(data["cells"]) >= 6
+    print(f"[PASS] Colab notebook JSON valid ({len(data['cells'])} cells).")
+
+
+if __name__ == "__main__":
+    test_biomechanics_and_com_balance()
+    test_notebook_json_valid()

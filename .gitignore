@@ -1,0 +1,23 @@
+# Virtual environments & Python caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Large model weights & datasets (host ONNX/PT on Hugging Face Hub or GitHub Releases)
+models/*.onnx
+models/*.onnx.data
+models/*.pt
+models/*.task
+outputs/
+data/
+*.npz
+*.zip
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
