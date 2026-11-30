@@ -49,6 +49,37 @@ HAND_LANDMARKER_URL = (
     "hand_landmarker/float16/1/hand_landmarker.task"
 )
 
+DEFAULT_ONNX_REL_PATH = Path("models/yoho_v0_3.onnx")
+DEFAULT_ONNX_RELEASE_URL = (
+    "https://github.com/feedseawave/YOHO/releases/download/v0.3.0/yoho_v0_3.onnx"
+)
+
+
+def ensure_checkpoint(checkpoint_path: str | Path, download_url: str = DEFAULT_ONNX_RELEASE_URL) -> Path:
+    """Return local checkpoint path, auto-downloading YOHO v0.3 ONNX from GitHub Releases if absent."""
+    path = Path(checkpoint_path)
+    if path.exists():
+        return path
+    if path.suffix.lower() == ".onnx" and path.name == DEFAULT_ONNX_REL_PATH.name:
+        import urllib.request
+
+        path.parent.mkdir(parents=True, exist_ok=True)
+        print(f"[YOHO] Checkpoint not found at {path}. Downloading pretrained YOHO v0.3 ONNX (~33.8 MB)...")
+        print(f"[YOHO] Source: {download_url}")
+        tmp_path = path.with_suffix(".onnx.part")
+        try:
+            urllib.request.urlretrieve(download_url, str(tmp_path))
+            tmp_path.replace(path)
+            print(f"[YOHO] Downloaded pretrained model to {path} ({path.stat().st_size / 1024 / 1024:.2f} MB).")
+            return path
+        except Exception as exc:
+            tmp_path.unlink(missing_ok=True)
+            raise RuntimeError(
+                f"Failed to download pretrained YOHO v0.3 ONNX from {download_url}: {exc}\n"
+                f"Please download yoho_v0_3.onnx manually from GitHub Releases and place it at {path}."
+            ) from exc
+    raise FileNotFoundError(f"Checkpoint not found: {path}")
+
 
 class _MediaPipeHandDetector:
     """Unified wrapper supporting MediaPipe Tasks HandLandmarker (>=0.10.20 / 1.x) and legacy solutions."""
@@ -679,7 +710,12 @@ def build_gradio_demo(predictor: GraspErgonomicsPredictor) -> gr.Blocks:
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Launch Gradio UI for YOHO 0-10 Grasp Ergonomics Evaluation")
-    p.add_argument("--checkpoint", type=str, required=True, help="Path to yoho_v0_3.onnx or best_model.pt")
+    p.add_argument(
+        "--checkpoint",
+        type=str,
+        default=str(DEFAULT_ONNX_REL_PATH),
+        help="Path to yoho_v0_3.onnx or best_model.pt (auto-downloads v0.3 ONNX if missing)",
+    )
     p.add_argument("--calibrator", type=str, default=None, help="Optional lab_calibrator.json")
     p.add_argument("--share", action="store_true", help="Create public Gradio link")
     p.add_argument("--port", type=int, default=7860)
@@ -688,6 +724,7 @@ def parse_args() -> argparse.Namespace:
 
 if __name__ == "__main__":
     args = parse_args()
-    predictor = GraspErgonomicsPredictor(args.checkpoint, calibrator_path=args.calibrator)
+    ckpt_path = ensure_checkpoint(args.checkpoint)
+    predictor = GraspErgonomicsPredictor(ckpt_path, calibrator_path=args.calibrator)
     app = build_gradio_demo(predictor)
     app.launch(server_port=args.port, share=args.share)

@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import random
 import time
 from pathlib import Path
@@ -167,13 +168,14 @@ def train(args: argparse.Namespace) -> Path:
         eval_phone_prob=0.50,
         max_samples=args.max_val_samples,
     )
-    print(f"[Train] Train samples: {len(train_ds)} | Val samples: {len(val_ds)}")
+    effective_workers = min(args.num_workers, max(1, os.cpu_count() or 2))
+    print(f"[Train] Train samples: {len(train_ds)} | Val samples: {len(val_ds)} | workers={effective_workers}")
 
     train_loader = DataLoader(
         train_ds,
         batch_size=args.batch_size,
         shuffle=True,
-        num_workers=args.num_workers,
+        num_workers=effective_workers,
         pin_memory=(device.type == "cuda"),
         drop_last=True,
     )
@@ -181,7 +183,7 @@ def train(args: argparse.Namespace) -> Path:
         val_ds,
         batch_size=args.batch_size,
         shuffle=False,
-        num_workers=args.num_workers,
+        num_workers=effective_workers,
         pin_memory=(device.type == "cuda"),
     )
 
