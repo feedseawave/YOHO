@@ -50,13 +50,17 @@ HAND_LANDMARKER_URL = (
 )
 
 DEFAULT_ONNX_REL_PATH = Path("models/yoho_v0_3.onnx")
-DEFAULT_ONNX_RELEASE_URL = (
-    "https://github.com/feedseawave/YOHO/releases/download/v0.3.0/yoho_v0_3.onnx"
+DEFAULT_ONNX_RELEASE_URLS = (
+    "https://github.com/feedseawave/YOHO/releases/download/v0.3.0/yoho_v0_3.onnx",
+    "https://huggingface.co/feedseawave/YOHO/resolve/main/yoho_v0_3.onnx",
 )
 
 
-def ensure_checkpoint(checkpoint_path: str | Path, download_url: str = DEFAULT_ONNX_RELEASE_URL) -> Path:
-    """Return local checkpoint path, auto-downloading YOHO v0.3 ONNX from GitHub Releases if absent."""
+def ensure_checkpoint(
+    checkpoint_path: str | Path,
+    download_urls: Tuple[str, ...] = DEFAULT_ONNX_RELEASE_URLS,
+) -> Path:
+    """Return local checkpoint path, auto-downloading YOHO v0.3 ONNX (GitHub Releases -> HF Hub mirror) if absent."""
     path = Path(checkpoint_path)
     if path.exists():
         return path
@@ -65,19 +69,23 @@ def ensure_checkpoint(checkpoint_path: str | Path, download_url: str = DEFAULT_O
 
         path.parent.mkdir(parents=True, exist_ok=True)
         print(f"[YOHO] Checkpoint not found at {path}. Downloading pretrained YOHO v0.3 ONNX (~33.8 MB)...")
-        print(f"[YOHO] Source: {download_url}")
         tmp_path = path.with_suffix(".onnx.part")
-        try:
-            urllib.request.urlretrieve(download_url, str(tmp_path))
-            tmp_path.replace(path)
-            print(f"[YOHO] Downloaded pretrained model to {path} ({path.stat().st_size / 1024 / 1024:.2f} MB).")
-            return path
-        except Exception as exc:
-            tmp_path.unlink(missing_ok=True)
-            raise RuntimeError(
-                f"Failed to download pretrained YOHO v0.3 ONNX from {download_url}: {exc}\n"
-                f"Please download yoho_v0_3.onnx manually from GitHub Releases and place it at {path}."
-            ) from exc
+        last_exc: Optional[Exception] = None
+        for url in download_urls:
+            print(f"[YOHO] Trying: {url}")
+            try:
+                urllib.request.urlretrieve(url, str(tmp_path))
+                tmp_path.replace(path)
+                print(f"[YOHO] Downloaded pretrained model to {path} ({path.stat().st_size / 1024 / 1024:.2f} MB).")
+                return path
+            except Exception as exc:
+                tmp_path.unlink(missing_ok=True)
+                last_exc = exc
+                print(f"[YOHO] Mirror failed ({exc}); trying next source...")
+        raise RuntimeError(
+            f"Failed to download pretrained YOHO v0.3 ONNX from all mirrors: {last_exc}\n"
+            f"Please download yoho_v0_3.onnx manually from GitHub Releases or Hugging Face and place it at {path}."
+        ) from last_exc
     raise FileNotFoundError(f"Checkpoint not found: {path}")
 
 

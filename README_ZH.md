@@ -4,6 +4,7 @@
 
 [![License: MIT Code](https://img.shields.io/badge/Code%20License-MIT-blue.svg)](LICENSE)
 [![Weights: Research Only](https://img.shields.io/badge/Weights-Research%20%2F%20Non--Commercial-orange.svg)](LICENSE)
+[![Hugging Face Model](https://img.shields.io/badge/%F0%9F%A4%97%20Model-feedseawave%2FYOHO-yellow.svg)](https://huggingface.co/feedseawave/YOHO)
 [![Model Size](https://img.shields.io/badge/ONNX%20FP32-33.8%20MB%20(8.71M)-brightgreen.svg)](https://github.com/feedseawave/YOHO/releases/tag/v0.3.0)
 [![CPU Latency](https://img.shields.io/badge/CPU%20Inference-~10.7%20ms%20(No%20PyTorch)-success.svg)](#纯-cpu-快速运行免装-pytorch)
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/feedseawave/YOHO/blob/main/colab_train_and_demo.ipynb)
@@ -84,7 +85,7 @@ pip install -r requirements-cpu.txt
 python -m src.app
 ```
 
-首次运行 `python -m src.app` 会自动从 [GitHub Releases (`v0.3.0`)](https://github.com/feedseawave/YOHO/releases/tag/v0.3.0) 下载 `models/yoho_v0_3.onnx`（33.77 MB），随后浏览器打开 `http://127.0.0.1:7860` 即可体验单图即时诊断与批量实验照片导出 CSV。
+首次运行 `python -m src.app` 会自动从 [GitHub Releases (`v0.3.0`)](https://github.com/feedseawave/YOHO/releases/tag/v0.3.0)（并自动兜底 [Hugging Face Hub](https://huggingface.co/feedseawave/YOHO)）下载 `models/yoho_v0_3.onnx`（33.77 MB），随后浏览器打开 `http://127.0.0.1:7860` 即可体验单图即时诊断与批量实验照片导出 CSV。
 
 如需手动指定本地权重路径：
 ```bash

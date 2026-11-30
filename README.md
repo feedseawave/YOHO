@@ -4,6 +4,7 @@
 
 [![License: MIT Code](https://img.shields.io/badge/Code%20License-MIT-blue.svg)](LICENSE)
 [![Weights: Research Only](https://img.shields.io/badge/Weights-Research%20%2F%20Non--Commercial-orange.svg)](LICENSE)
+[![Hugging Face Model](https://img.shields.io/badge/%F0%9F%A4%97%20Model-feedseawave%2FYOHO-yellow.svg)](https://huggingface.co/feedseawave/YOHO)
 [![Model Size](https://img.shields.io/badge/ONNX%20FP32-33.8%20MB%20(8.71M)-brightgreen.svg)](https://github.com/feedseawave/YOHO/releases/tag/v0.3.0)
 [![CPU Latency](https://img.shields.io/badge/CPU%20Inference-~10.7%20ms%20(No%20PyTorch)-success.svg)](#quick-start-pure-cpu--zero-pytorch-required)
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/feedseawave/YOHO/blob/main/colab_train_and_demo.ipynb)
@@ -87,7 +88,7 @@ pip install -r requirements-cpu.txt
 python -m src.app
 ```
 
-On first launch, `python -m src.app` automatically downloads `models/yoho_v0_3.onnx` (33.77 MB) from [GitHub Releases (`v0.3.0`)](https://github.com/feedseawave/YOHO/releases/tag/v0.3.0) and opens `http://127.0.0.1:7860`, where you can:
+On first launch, `python -m src.app` automatically downloads `models/yoho_v0_3.onnx` (33.77 MB) from [GitHub Releases (`v0.3.0`)](https://github.com/feedseawave/YOHO/releases/tag/v0.3.0) (with automatic fallback to [Hugging Face Hub](https://huggingface.co/feedseawave/YOHO)) and opens `http://127.0.0.1:7860`, where you can:
 1. Evaluate single photos with 0–10 sub-scores and green/yellow/red 21-joint strain X-ray overlays;
 2. Batch-evaluate folders of prototypes/participants and export an Excel/SPSS/R-ready CSV.
 
