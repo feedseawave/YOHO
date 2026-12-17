@@ -8,7 +8,7 @@ pinned: false
 license: mit
 models:
   - feedseawave/YOHO
-short_description: 0-10 handheld grasp comfort, CoM lever arm & 21/42-joint strain in WASM
+short_description: Handheld grasp comfort (0-10) & CoM torque in browser WASM
 ---
 
 # YOHO (You Only Hold Once) v0.4 — Live Browser Demo
