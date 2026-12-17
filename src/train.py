@@ -1,13 +1,15 @@
-"""Training and evaluation script for the 0-10 Grasp Ergonomics vision model.
+"""Training and evaluation script for YOHO v0.4 (Spatial FPN + DSNT + Hand Presence).
 
-Example (Colab L4 / T4 GPU — ~8.7M params, ~10-15 min on L4):
+Example (Colab L4 GPU — ~9.0M params, ~25-35 min for 24 epochs):
     python -m src.train \
         --data-root /content/data/freihand \
-        --output-dir outputs/convnext_pico_0_10 \
+        --output-dir /content/YOHO/outputs/yoho_v0_4 \
         --backbone convnext_pico.d1_in1k \
-        --epochs 14 \
-        --batch-size 96 \
-        --num-bg-versions 2
+        --epochs 24 \
+        --batch-size 128 \
+        --num-bg-versions 4 \
+        --phone-prob 0.65 \
+        --neg-prob 0.12
 """
 
 from __future__ import annotations
@@ -32,7 +34,7 @@ from tqdm import tqdm
 
 from .dataset import FreiHANDErgonomicsDataset
 from .ergonomics import SUBSCORE_NAMES
-from .model import DEFAULT_BACKBONE, GraspErgonomicsLoss, GraspErgonomicsNet
+from .model import DEFAULT_BACKBONE, MODEL_VERSION, GraspErgonomicsLoss, GraspErgonomicsNet
 
 
 def set_seed(seed: int) -> None:
@@ -47,16 +49,30 @@ def compute_metrics(
     preds: np.ndarray,
     targets: np.ndarray,
     has_com: np.ndarray | None = None,
+    presence_preds: np.ndarray | None = None,
+    presence_targets: np.ndarray | None = None,
 ) -> Dict[str, float]:
-    """Compute MAE, RMSE, Pearson r, and Spearman rho on 0-10 comfort scores."""
+    """Compute MAE, RMSE, Pearson r, Spearman rho (on positive samples) and presence accuracy."""
     metrics: Dict[str, float] = {}
-    diff = preds - targets
+
+    if presence_preds is not None and presence_targets is not None:
+        pred_bin = (presence_preds >= 0.5).astype(np.float32)
+        gt_bin = (presence_targets >= 0.5).astype(np.float32)
+        metrics["presence_acc"] = float(np.mean(pred_bin == gt_bin))
+        pos_mask = gt_bin > 0.5
+    else:
+        pos_mask = np.ones(len(preds), dtype=bool)
+
+    p_pos = preds[pos_mask]
+    t_pos = targets[pos_mask]
+    com_pos = has_com[pos_mask] if has_com is not None else None
+    diff = p_pos - t_pos
 
     overall_mae = float(np.mean(np.abs(diff[:, 0])))
     overall_rmse = float(np.sqrt(np.mean(diff[:, 0] ** 2)))
-    if np.std(preds[:, 0]) > 1e-6 and np.std(targets[:, 0]) > 1e-6:
-        r_val = float(pearsonr(preds[:, 0], targets[:, 0]).statistic)
-        rho_val = float(spearmanr(preds[:, 0], targets[:, 0]).statistic)
+    if np.std(p_pos[:, 0]) > 1e-6 and np.std(t_pos[:, 0]) > 1e-6:
+        r_val = float(pearsonr(p_pos[:, 0], t_pos[:, 0]).statistic)
+        rho_val = float(spearmanr(p_pos[:, 0], t_pos[:, 0]).statistic)
     else:
         r_val, rho_val = 0.0, 0.0
 
@@ -65,9 +81,9 @@ def compute_metrics(
     metrics["overall_pearson_r"] = r_val
     metrics["overall_spearman_rho"] = rho_val
 
-    for i, name in enumerate(SUBSCORE_NAMES[: preds.shape[1]]):
-        if name == "com_balance" and has_com is not None and np.any(has_com > 0.5):
-            mask = has_com > 0.5
+    for i, name in enumerate(SUBSCORE_NAMES[: p_pos.shape[1]]):
+        if name == "com_balance" and com_pos is not None and np.any(com_pos > 0.5):
+            mask = com_pos > 0.5
             metrics[f"mae_{name}"] = float(np.mean(np.abs(diff[mask, i])))
         else:
             metrics[f"mae_{name}"] = float(np.mean(np.abs(diff[:, i])))
@@ -86,10 +102,13 @@ def evaluate(
     all_preds: List[np.ndarray] = []
     all_targets: List[np.ndarray] = []
     all_has_com: List[np.ndarray] = []
+    all_pres_pred: List[np.ndarray] = []
+    all_pres_gt: List[np.ndarray] = []
     total_loss = 0.0
     total_batches = 0
-    strain_abs_err = 0.0
-    joint2d_abs_err = 0.0
+    strain_err_sum = 0.0
+    joint2d_err_sum = 0.0
+    pos_count = 0
 
     for batch in tqdm(loader, desc="Validating", leave=False):
         batch = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
@@ -99,21 +118,35 @@ def evaluate(
 
         total_loss += float(losses["total"].item())
         total_batches += 1
-        strain_abs_err += float(torch.mean(torch.abs(out["joint_strain"] - batch["joint_strain"])).item())
-        joint2d_abs_err += float(torch.mean(torch.abs(out["joints_2d"] - batch["joints_2d"])).item())
+
+        pres_gt = batch.get("hand_presence", torch.ones(batch["scores"].shape[0], device=device))
+        pos = pres_gt > 0.5
+        n_pos = int(pos.sum().item())
+        if n_pos > 0:
+            strain_err_sum += float(torch.abs(out["joint_strain"][pos] - batch["joint_strain"][pos]).mean(dim=-1).sum().item())
+            joint2d_err_sum += float(torch.abs(out["joints_2d"][pos] - batch["joints_2d"][pos]).mean(dim=(1, 2)).sum().item())
+            pos_count += n_pos
 
         all_preds.append(out["scores"].float().cpu().numpy())
         all_targets.append(batch["scores"].float().cpu().numpy())
         if "has_com_label" in batch:
             all_has_com.append(batch["has_com_label"].float().cpu().numpy())
+        all_pres_pred.append(out["hand_presence"].squeeze(-1).float().cpu().numpy())
+        all_pres_gt.append(pres_gt.float().cpu().numpy())
 
     preds_np = np.concatenate(all_preds, axis=0)
     targets_np = np.concatenate(all_targets, axis=0)
     has_com_np = np.concatenate(all_has_com, axis=0) if all_has_com else None
-    metrics = compute_metrics(preds_np, targets_np, has_com=has_com_np)
+    pres_pred_np = np.concatenate(all_pres_pred, axis=0)
+    pres_gt_np = np.concatenate(all_pres_gt, axis=0)
+
+    metrics = compute_metrics(
+        preds_np, targets_np, has_com=has_com_np,
+        presence_preds=pres_pred_np, presence_targets=pres_gt_np,
+    )
     metrics["val_loss"] = total_loss / max(total_batches, 1)
-    metrics["strain_mae"] = strain_abs_err / max(total_batches, 1)
-    metrics["joints_2d_mae"] = joint2d_abs_err / max(total_batches, 1)
+    metrics["strain_mae"] = strain_err_sum / max(pos_count, 1)
+    metrics["joints_2d_mae"] = joint2d_err_sum / max(pos_count, 1)
     return metrics
 
 
@@ -125,7 +158,7 @@ def plot_history(history: List[Dict[str, float]], out_path: Path) -> None:
 
     axes[0].plot(epochs, [h["train_loss"] for h in history], label="Train Loss", marker="o")
     axes[0].plot(epochs, [h["val_loss"] for h in history], label="Val Loss", marker="s")
-    axes[0].set_title("Multi-Task Training Loss")
+    axes[0].set_title("YOHO v0.4 Multi-Task Training Loss")
     axes[0].set_xlabel("Epoch")
     axes[0].legend()
     axes[0].grid(alpha=0.3)
@@ -149,7 +182,7 @@ def train(args: argparse.Namespace) -> Path:
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    print(f"[Train] Device={device} | AMP={use_amp} | Backbone={args.backbone}")
+    print(f"[Train] YOHO {MODEL_VERSION} | Device={device} | AMP={use_amp} | Backbone={args.backbone}")
     bg_versions = tuple(range(args.num_bg_versions))
 
     train_ds = FreiHANDErgonomicsDataset(
@@ -158,6 +191,7 @@ def train(args: argparse.Namespace) -> Path:
         img_size=args.img_size,
         bg_versions=bg_versions,
         phone_prob=args.phone_prob,
+        neg_prob=args.neg_prob,
         max_samples=args.max_train_samples,
     )
     val_ds = FreiHANDErgonomicsDataset(
@@ -165,7 +199,8 @@ def train(args: argparse.Namespace) -> Path:
         split="val",
         img_size=args.img_size,
         bg_versions=(0,),
-        eval_phone_prob=0.50,
+        eval_phone_prob=0.55,
+        eval_neg_prob=0.10,
         max_samples=args.max_val_samples,
     )
     effective_workers = min(args.num_workers, max(1, os.cpu_count() or 2))
@@ -199,7 +234,7 @@ def train(args: argparse.Namespace) -> Path:
 
     if args.init_from and Path(args.init_from).exists():
         init_ckpt = torch.load(args.init_from, map_location=device, weights_only=False)
-        model.load_state_dict(init_ckpt["model_state_dict"])
+        model.load_state_dict(init_ckpt["model_state_dict"], strict=False)
         print(f"[Train] Warm-started model weights from {args.init_from}")
 
     backbone_params = list(model.backbone.parameters())
@@ -282,19 +317,17 @@ def train(args: argparse.Namespace) -> Path:
         }
         history.append(record)
 
-        com_str = f" | CoM_MAE={val_metrics['mae_com_balance']:.3f}" if "mae_com_balance" in val_metrics else ""
         print(
             f"[Epoch {epoch:02d}/{args.epochs}] "
             f"train_loss={train_loss:.4f} | val_loss={val_metrics['val_loss']:.4f} | "
-            f"Val 0-10 MAE={val_metrics['overall_mae']:.3f}{com_str} | "
-            f"Spearman={val_metrics['overall_spearman_rho']:.3f} | "
-            f"Pearson={val_metrics['overall_pearson_r']:.3f} | "
-            f"({elapsed:.1f}s)"
+            f"Val 0-10 MAE={val_metrics['overall_mae']:.3f} | CoM_MAE={val_metrics.get('mae_com_balance', 0.0):.3f} | "
+            f"2D_MAE={val_metrics['joints_2d_mae']:.4f} | PresAcc={val_metrics.get('presence_acc', 1.0):.3f} | "
+            f"Spearman={val_metrics['overall_spearman_rho']:.3f} | ({elapsed:.1f}s)"
         )
 
-        # Save latest checkpoint
         ckpt_payload = {
             "epoch": epoch,
+            "model_version": MODEL_VERSION,
             "backbone_name": args.backbone,
             "head_dim": args.head_dim,
             "num_scores": model.num_scores,
@@ -321,33 +354,27 @@ def train(args: argparse.Namespace) -> Path:
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Train 0-10 Hand Grasp Ergonomics Model on FreiHAND")
+    parser = argparse.ArgumentParser(description="Train YOHO v0.4 0-10 Hand Grasp Ergonomics Model on FreiHAND")
     parser.add_argument("--data-root", type=str, required=True, help="Directory containing unzipped FreiHAND_pub_v2")
-    parser.add_argument("--output-dir", type=str, default="outputs/run1", help="Directory to save checkpoints and logs")
-    parser.add_argument(
-        "--backbone",
-        type=str,
-        default=DEFAULT_BACKBONE,
-        help="timm backbone (e.g., convnext_pico.d1_in1k (~8.7M), mobilenetv4_conv_small.e2400_r224_in1k (~2.7M))",
-    )
+    parser.add_argument("--output-dir", type=str, default="outputs/yoho_v0_4", help="Directory to save checkpoints and logs")
+    parser.add_argument("--backbone", type=str, default=DEFAULT_BACKBONE)
     parser.add_argument("--head-dim", type=int, default=128)
     parser.add_argument("--img-size", type=int, default=224)
-    parser.add_argument("--epochs", type=int, default=14)
-    parser.add_argument("--batch-size", type=int, default=96)
+    parser.add_argument("--epochs", type=int, default=24)
+    parser.add_argument("--batch-size", type=int, default=128)
     parser.add_argument("--lr", type=float, default=4e-4)
-    parser.add_argument("--weight-decay", type=float, default=1e-2)
-    parser.add_argument("--dropout", type=float, default=0.15)
-    parser.add_argument("--num-bg-versions", type=int, default=2, choices=[1, 2, 3, 4],
-                        help="How many of FreiHAND's 4 background variants to use for training (2=fast ~52k, 4=full ~104k)")
-    parser.add_argument("--phone-prob", type=float, default=0.60,
-                        help="Probability of synthesizing smartphone-slab occlusion + CoM torque labels during training")
-    parser.add_argument("--max-train-samples", type=int, default=None, help="Optional cap for fast debugging")
-    parser.add_argument("--max-val-samples", type=int, default=None, help="Optional cap for fast debugging")
-    parser.add_argument("--num-workers", type=int, default=4)
+    parser.add_argument("--weight-decay", type=float, default=2e-2)
+    parser.add_argument("--dropout", type=float, default=0.18)
+    parser.add_argument("--num-bg-versions", type=int, default=4, choices=[1, 2, 3, 4])
+    parser.add_argument("--phone-prob", type=float, default=0.65)
+    parser.add_argument("--neg-prob", type=float, default=0.12)
+    parser.add_argument("--max-train-samples", type=int, default=None)
+    parser.add_argument("--max-val-samples", type=int, default=None)
+    parser.add_argument("--num-workers", type=int, default=6)
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--w-3d", type=float, default=2.0, help="3D hand geometry auxiliary loss weight")
-    parser.add_argument("--init-from", type=str, default=None, help="Warm-start model weights only (fresh optimizer/LR)")
-    parser.add_argument("--resume", type=str, default=None, help="Optional checkpoint path to resume from")
+    parser.add_argument("--w-3d", type=float, default=1.8)
+    parser.add_argument("--init-from", type=str, default=None)
+    parser.add_argument("--resume", type=str, default=None)
     return parser.parse_args()
 
 

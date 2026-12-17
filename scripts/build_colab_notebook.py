@@ -1,9 +1,9 @@
 """Build a single self-contained Google Colab notebook embedding all src/*.py files.
 
 When run on Google Colab, this notebook writes all `src/` modules into `/content/YOHO`,
-downloads FreiHAND_pub_v2.zip (3.7 GB), trains the 8.71M ConvNeXt-Pico YOHO v0.3 model
-for 20 epochs, evaluates on the unseen test split, exports a single-file FP32 ONNX
-(~33.8 MB, ~15-21 ms on CPU without PyTorch), and optionally launches the Gradio UI.
+downloads FreiHAND_pub_v2.zip (3.7 GB), trains the 9.12M ConvNeXt-Pico Spatial FPN + DSNT
+YOHO v0.4 model for 20 epochs, evaluates on the unseen test split, exports a single-file
+FP32 ONNX (~35.4 MB, ~11 ms on CPU without PyTorch), and optionally launches the Gradio UI.
 """
 
 from __future__ import annotations
@@ -49,10 +49,10 @@ def _code_cell(code: str) -> dict:
 def build_notebook() -> Path:
     cells = [
         _md_cell(
-            """# YOHO (You Only Hold Once) v0.3 — Single-Image Grasp Ergonomics Evaluator
+            """# YOHO (You Only Hold Once) v0.4 — Single & Dual-Hand Grasp Ergonomics Evaluator
 
-- **Architecture**: `convnext_pico.d1_in1k` + shared-bottleneck multi-task heads (**8.71M parameters**), exported as a single self-contained **FP32 ONNX (~33.8 MB)** that runs in **~15–21 ms/image on standard CPUs** without PyTorch.
-- **Self-Contained Notebook**: Running the cells below writes all `src/` modules into `/content/YOHO`, downloads `FreiHAND_pub_v2.zip` (3.7 GB), precomputes 0–10 biomechanical labels, trains YOHO v0.3 for 20 epochs with synthetic portrait & landscape phone occlusion + CoM torque balance, evaluates on the unseen test split, and exports `yoho_v0_3.onnx`."""
+- **Architecture**: `convnext_pico.d1_in1k` + Spatial FPN (`14x14` + `7x7`) + translation-equivariant **DSNT 2D Heatmap Soft-Argmax** + joint-attention pooling + native **`hand_presence` refusal head** (**9.12M parameters**), exported as a single self-contained **FP32 ONNX (~35.4 MB)** that runs in **~11 ms/hand on standard CPUs** without PyTorch.
+- **Self-Contained Notebook**: Running the cells below writes all `src/` modules into `/content/YOHO`, downloads `FreiHAND_pub_v2.zip` (3.7 GB), precomputes 0–10 biomechanical labels, trains YOHO v0.4 for 20 epochs with 3D-perspective bright/dark smartphone occlusion, sharp real-photo hard negatives, and CoM torque balance, evaluates on the unseen test split, and exports `yoho_v0_4.onnx`."""
         ),
         _code_cell(
             """# 1. Check GPU environment and initialize working directory
@@ -126,8 +126,8 @@ plt.tight_layout()
 plt.show()"""
         ),
         _code_cell(
-            """# 5. Train YOHO v0.3 on GPU (8.71M params, 65% portrait/landscape phone occlusion, CoM torque, +-55 deg rotation, 20 epochs)
-OUTPUT_DIR = '/content/YOHO/outputs/yoho_v0_3'
+            """# 5. Train YOHO v0.4 on GPU (9.12M params, Spatial FPN + DSNT, 65% 3D-perspective phone aug, 14% hard negatives, 20 epochs)
+OUTPUT_DIR = '/content/YOHO/outputs/yoho_v0_4'
 
 !python -m src.train \\
     --data-root /content/data/freihand \\
@@ -136,15 +136,16 @@ OUTPUT_DIR = '/content/YOHO/outputs/yoho_v0_3'
     --head-dim 128 \\
     --epochs 20 \\
     --batch-size 128 \\
-    --lr 4e-4 \\
+    --lr 4.5e-4 \\
     --weight-decay 2e-2 \\
     --dropout 0.18 \\
     --num-bg-versions 3 \\
     --phone-prob 0.65 \\
+    --neg-prob 0.14 \\
     --num-workers 4"""
         ),
         _code_cell(
-            """# 6. Inspect training curves, evaluate on unseen test split, and export single-file FP32 ONNX (yoho_v0_3.onnx)
+            """# 6. Inspect training curves, evaluate on unseen test split, and export single-file FP32 ONNX (yoho_v0_4.onnx)
 import json, torch
 from pathlib import Path
 from torch.utils.data import DataLoader
@@ -163,24 +164,24 @@ device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
 ckpt = torch.load(f'{OUTPUT_DIR}/best_model.pt', map_location=device, weights_only=False)
 m = GraspErgonomicsNet(ckpt.get('backbone_name', 'convnext_pico.d1_in1k'), pretrained=False, head_dim=int(ckpt.get('head_dim', 128)), num_scores=int(ckpt.get('num_scores', 6))).to(device)
 m.load_state_dict(ckpt['model_state_dict'])
-test_loader = DataLoader(FreiHANDErgonomicsDataset('/content/data/freihand', split='test', bg_versions=(0,), eval_phone_prob=0.50), batch_size=128, shuffle=False, num_workers=4, pin_memory=True)
+test_loader = DataLoader(FreiHANDErgonomicsDataset('/content/data/freihand', split='test', bg_versions=(0,), eval_phone_prob=0.55, eval_neg_prob=0.12), batch_size=128, shuffle=False, num_workers=4, pin_memory=True)
 tm = evaluate(m, test_loader, GraspErgonomicsLoss().to(device), device, use_amp=(device.type == 'cuda'))
 tm_rounded = {k: round(v, 4) for k, v in tm.items()}
 Path(f'{OUTPUT_DIR}/test_metrics.json').write_text(json.dumps(tm_rounded, indent=2))
-print('[YOHO v0.3 UNSEEN TEST]', json.dumps(tm_rounded, indent=2))
+print('[YOHO v0.4 UNSEEN TEST]', json.dumps(tm_rounded, indent=2))
 
 !python -m src.export_onnx \\
     --checkpoint {OUTPUT_DIR}/best_model.pt \\
-    --output {OUTPUT_DIR}/yoho_v0_3.onnx"""
+    --output {OUTPUT_DIR}/yoho_v0_4.onnx"""
         ),
         _code_cell(
-            """# 7. Launch interactive Gradio demo (or uncomment below to directly download yoho_v0_3.onnx)
+            """# 7. Launch interactive Gradio demo (or uncomment below to directly download yoho_v0_4.onnx)
 # from google.colab import files
-# files.download(f'{OUTPUT_DIR}/yoho_v0_3.onnx')
+# files.download(f'{OUTPUT_DIR}/yoho_v0_4.onnx')
 
 from src.app import GraspErgonomicsPredictor, build_gradio_demo
 
-predictor = GraspErgonomicsPredictor(f'{OUTPUT_DIR}/yoho_v0_3.onnx')
+predictor = GraspErgonomicsPredictor(f'{OUTPUT_DIR}/yoho_v0_4.onnx')
 demo = build_gradio_demo(predictor)
 demo.launch(share=True, debug=False)"""
         ),

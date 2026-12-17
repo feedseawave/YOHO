@@ -11,6 +11,10 @@ models/*.onnx
 models/*.onnx.data
 models/*.pt
 models/*.task
+models/*.tflite
+web_demo/*.onnx
+web_demo/*.task
+web_demo/*.tflite
 outputs/
 data/
 *.npz

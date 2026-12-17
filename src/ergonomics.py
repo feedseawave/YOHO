@@ -1,4 +1,4 @@
-"""Biomechanical 0-10 hand grasp ergonomic comfort evaluator (YOHO v0.3 with Portrait & Landscape CoM Torque).
+"""Biomechanical 0-10 hand grasp ergonomic comfort evaluator (YOHO v0.4 with Dual-Hand & CoM Torque).
 
 Joint indexing follows the standard FreiHAND / MediaPipe 21-joint convention:
     0: Wrist
@@ -18,6 +18,7 @@ All comfort scores are reported on a 0.0 to 10.0 scale:
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
@@ -331,17 +332,22 @@ def evaluate_hand_ergonomics(
         power=1.55, low_weight=0.95, high_weight=1.35,
     )
 
-    # Also detect locked-straight hyper-stretched thumb (CMC->tip nearly equal to sum of thumb bones)
+    # Detect locked-straight hyper-stretched thumb ONLY when combined with cross-palm reach or wide abduction.
+    # A relaxed straight thumb resting vertically along the side bezel (ulnar_reach < 0, abd ~ 35 deg) is comfortable!
     thumb_bone_sum = (
         float(np.linalg.norm(pts[2] - pts[1]))
         + float(np.linalg.norm(pts[3] - pts[2]))
         + float(np.linalg.norm(pts[4] - pts[3]))
     ) + 1e-8
     thumb_straightness = float(np.linalg.norm(pts[4] - pts[1])) / thumb_bone_sum
-    p_thumb_stretch = _zone_penalty(
+    p_thumb_stretch_raw = _zone_penalty(
         thumb_straightness, low=0.45, high=0.93, low_span=0.25, high_span=0.07,
         power=1.4, low_weight=0.8, high_weight=1.0,
     )
+    reach_gate = float(np.clip((ulnar_reach + 0.04) / 0.22, 0.0, 1.0))
+    abd_gate = float(np.clip((thumb_abduction - 48.0) / 22.0, 0.0, 1.0))
+    stretch_gate = max(reach_gate, 0.75 * abd_gate)
+    p_thumb_stretch = p_thumb_stretch_raw * stretch_gate
 
     joint_strain[1] = np.clip(0.60 * p_thumb_abd + 0.40 * p_thumb_reach, 0.0, 1.0)
     joint_strain[2] = np.clip(0.45 * p_thumb_mcp + 0.30 * p_thumb_abd + 0.25 * p_thumb_reach, 0.0, 1.0)
@@ -539,3 +545,50 @@ def generate_ergonomic_advice(scores: Dict[str, float]) -> List[str]:
             "Grasp posture stays close to neutral functional resting alignment with balanced CoM and low joint strain."
         )
     return advice
+
+
+def combine_dual_hand_ergonomics(
+    hand_scores: List[Dict[str, float]],
+    palm_centers_norm: Optional[List[Tuple[float, float]]] = None,
+) -> Dict[str, float]:
+    """Combine two single-hand 0-10 evaluations into a physically grounded dual-hand comfort report.
+
+    When two hands jointly support a handheld device from opposite sides/bottom (e.g., two-hand
+    landscape gaming or two-thumb portrait typing), single-hand cantilever tipping torque is
+    counterbalanced by opposing bilateral support while individual joint strains still apply.
+    """
+    if not hand_scores:
+        return {k: 0.0 for k in SUBSCORE_NAMES}
+    if len(hand_scores) == 1:
+        return dict(hand_scores[0])
+
+    s1, s2 = hand_scores[0], hand_scores[1]
+
+    # Bilateral CoM counterbalance: opposing two-hand support removes most single-hand tipping torque
+    support_bonus = 1.0
+    if palm_centers_norm is not None and len(palm_centers_norm) >= 2:
+        dx = abs(palm_centers_norm[0][0] - palm_centers_norm[1][0])
+        dy = abs(palm_centers_norm[0][1] - palm_centers_norm[1][1])
+        sep = math.hypot(dx, dy)
+        # Opposing separation (typically 0.14 - 0.70 of frame) gives full bilateral torque balance
+        support_bonus = float(np.clip((sep - 0.06) / 0.16, 0.35, 1.0))
+
+    raw_com = max(s1["com_balance"], s2["com_balance"])
+    dual_com = float(np.clip(raw_com + support_bonus * (9.5 - raw_com) * 0.78, raw_com, 9.6))
+
+    # Subscores combine mean + mild weakest-link emphasis across left & right hands
+    merged: Dict[str, float] = {}
+    for key in ("thumb", "finger_posture", "splay_synergy", "grip_arch"):
+        v1, v2 = s1[key], s2[key]
+        merged[key] = round(float(0.65 * (0.5 * (v1 + v2)) + 0.35 * min(v1, v2)), 1)
+    merged["com_balance"] = round(dual_com, 1)
+
+    overall = combine_overall_comfort(
+        merged["thumb"],
+        merged["finger_posture"],
+        merged["splay_synergy"],
+        merged["grip_arch"],
+        com_balance=merged["com_balance"],
+    )
+    merged["overall"] = round(overall, 1)
+    return merged

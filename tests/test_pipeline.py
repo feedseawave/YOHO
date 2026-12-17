@@ -1,4 +1,4 @@
-"""Sanity tests for YOHO v0.3 biomechanics (6 scores incl. CoM torque), sanity gate, & notebook validity."""
+"""Sanity tests for YOHO v0.4 biomechanics (6 scores incl. CoM torque), dual-hand CoM, 3D phone aug, hard negatives & notebook validity."""
 
 from __future__ import annotations
 
@@ -14,10 +14,12 @@ sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.ergonomics import (
     check_hand_skeleton_sanity,
+    combine_dual_hand_ergonomics,
     compute_com_balance_score,
     evaluate_hand_ergonomics,
     normalize_hand_3d,
 )
+from src.phone_aug import apply_synthetic_phone_occlusion, synthesize_hard_negative
 
 
 def _build_finger_chain(
@@ -157,10 +159,45 @@ def test_biomechanics_and_com_balance() -> None:
     ev_stretch = evaluate_hand_ergonomics(wide_phone_stretch)
     assert ev_stretch.overall < 6.5
 
+    # v0.4 check: relaxed straight thumb along side bezel (low ulnar reach) should NOT be over-penalized!
+    bezel_thumb = make_synthetic_right_hand(
+        finger_flex=[(30, 38, 22), (32, 40, 24), (34, 42, 24), (36, 42, 22)],
+        finger_splay_deg=[-8, -2, 4, 10],
+        thumb_abd_deg=34.0,
+        thumb_mcp_flex=6.0,
+        thumb_ip_flex=4.0,
+        thumb_cross_palm=0.0,
+    )
+    ev_bezel = evaluate_hand_ergonomics(bezel_thumb, com_balance=com_mid)
+    print(f"Straight bezel thumb comfort={ev_bezel.thumb:.2f}, overall={ev_bezel.overall:.2f}")
+    assert ev_bezel.thumb >= 8.0, f"Bezel thumb over-penalized: {ev_bezel.thumb}"
+
+    # Dual-hand bilateral CoM counterbalance check
+    dual = combine_dual_hand_ergonomics(
+        [
+            {"overall": 5.5, "thumb": 8.0, "finger_posture": 8.2, "splay_synergy": 8.8, "grip_arch": 9.0, "com_balance": 2.5},
+            {"overall": 5.6, "thumb": 7.8, "finger_posture": 8.0, "splay_synergy": 8.6, "grip_arch": 9.0, "com_balance": 2.8},
+        ],
+        palm_centers_norm=[(0.25, 0.55), (0.75, 0.55)],
+    )
+    print(f"Dual-hand combined: {dual}")
+    assert dual["com_balance"] >= 7.5 and dual["overall"] >= 7.5
+
+    # Synthetic v0.4 phone occlusion & hard negative sanity check
+    rng = np.random.default_rng(7)
+    dummy_img = np.full((224, 224, 3), 180, dtype=np.uint8)
+    dummy_uv = np.stack([np.linspace(70, 150, 21), np.linspace(60, 170, 21)], axis=-1).astype(np.float32)
+    out_rgb, out_sc, out_st, com_b = apply_synthetic_phone_occlusion(
+        dummy_img, dummy_uv, ev_mid.as_score_vector(), ev_mid.joint_strain, rng=rng
+    )
+    assert out_rgb.shape == (224, 224, 3) and 0.0 <= com_b <= 10.0
+    neg_img = synthesize_hard_negative(dummy_img, rng=rng)
+    assert neg_img.shape == (224, 224, 3)
+
     normed = normalize_hand_3d(neutral)
     assert np.allclose(normed[0], 0.0, atol=1e-6)
     assert abs(np.linalg.norm(normed[9]) - 1.0) < 1e-5
-    print("[PASS] YOHO v0.3 Biomechanics, CoM balance, Sanity Gate & SE(3) tests passed!")
+    print("[PASS] YOHO v0.4 Biomechanics, Dual-Hand CoM, 3D-Phone Aug, Hard Negatives & Sanity Gate passed!")
 
 
 def test_notebook_json_valid() -> None:

@@ -30,3 +30,23 @@ ICCV 2019, University of Freiburg) inherit FreiHAND's terms of use:
 - Research and non-commercial purposes only.
 - Commercial use of weights trained on FreiHAND is prohibited unless retrained
   on commercially licensed or proprietary datasets.
+
+===============================================================================
+THIRD-PARTY RUNTIME MODELS & DEPENDENCIES
+===============================================================================
+To provide reliable out-of-the-box 2D hand landmark localization, open-world
+non-hand rejection, and device bounding-box detection, the runtime pipeline
+auto-downloads and uses two UNMODIFIED pretrained Google MediaPipe models:
+- HandLandmarker (hand_landmarker.task) — Copyright Google LLC, Apache 2.0
+  Source: https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task
+- EfficientDet-Lite0 ObjectDetector (efficientdet_lite0.tflite) — Copyright Google LLC, Apache 2.0
+  Source: https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite0/int8/1/efficientdet_lite0.tflite
+
+Training backbone & browser runtime attributions:
+- Backbone weights: convnext_pico.d1_in1k via timm (Ross Wightman / Hugging Face, Apache 2.0)
+- Browser ONNX runtime: onnxruntime-web (Microsoft Corporation, MIT License)
+- Browser MediaPipe runtime: @mediapipe/tasks-vision (Google LLC, Apache 2.0)
+- Full Apache License 2.0 text: https://www.apache.org/licenses/LICENSE-2.0
+
+Showcase & example photos in assets/ and web_demo/examples/ are sourced from
+CC0 1.0 Public Domain photography (no personal or private user images).

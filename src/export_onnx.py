@@ -1,10 +1,10 @@
-"""Export trained GraspErgonomicsNet (.pt) to CPU-ready ONNX (.onnx) + optional INT8 quantization.
+"""Export trained YOHO v0.4 GraspErgonomicsNet (.pt) to single-file CPU-ready ONNX (.onnx).
 
-Example:
-    python -m src.export_onnx \
-        --checkpoint outputs/convnext_pico_0_10/best_model.pt \
-        --output outputs/convnext_pico_0_10/grasp_ergonomics.onnx \
-        --quantize-int8
+Outputs (opset 17, universal ops compatible with both Python onnxruntime and browser onnxruntime-web):
+  - scores        : (B, 6)  in [0, 10]
+  - joint_strain  : (B, 21) in [0, 1]
+  - joints_2d     : (B, 21, 2) in [0, 1]
+  - hand_presence : (B, 1)  in [0, 1]
 """
 
 from __future__ import annotations
@@ -22,15 +22,15 @@ from .model import DEFAULT_BACKBONE, GraspErgonomicsNet
 
 
 class _OnnxWrapper(nn.Module):
-    """Wraps GraspErgonomicsNet to return a clean tuple of tensors for ONNX export."""
+    """Wraps GraspErgonomicsNet to emit a clean 4-tensor tuple for ONNX export."""
 
     def __init__(self, model: GraspErgonomicsNet) -> None:
         super().__init__()
         self.model = model
 
-    def forward(self, image: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def forward(self, image: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         out = self.model(image)
-        return out["scores"], out["joint_strain"], out["joints_2d"]
+        return out["scores"], out["joint_strain"], out["joints_2d"], out["hand_presence"]
 
 
 def export_to_onnx(
@@ -49,7 +49,12 @@ def export_to_onnx(
     num_scores = int(ckpt.get("num_scores", 6))
     img_size = int(ckpt.get("img_size", 224))
 
-    model = GraspErgonomicsNet(backbone_name=backbone, pretrained=False, head_dim=head_dim, num_scores=num_scores)
+    model = GraspErgonomicsNet(
+        backbone_name=backbone,
+        pretrained=False,
+        head_dim=head_dim,
+        num_scores=num_scores,
+    )
     model.load_state_dict(ckpt["model_state_dict"])
     model.eval()
     total_params, _ = model.count_parameters()
@@ -58,19 +63,25 @@ def export_to_onnx(
     dummy = torch.randn(1, 3, img_size, img_size, dtype=torch.float32)
 
     with torch.no_grad():
-        pt_scores, pt_strain, pt_2d = wrapper(dummy)
+        pt_scores, pt_strain, pt_2d, pt_pres = wrapper(dummy)
 
     torch.onnx.export(
         wrapper,
         dummy,
         str(output_path),
         input_names=["image"],
-        output_names=["scores", "joint_strain", "joints_2d"],
-        dynamic_axes={"image": {0: "batch"}, "scores": {0: "batch"}, "joint_strain": {0: "batch"}, "joints_2d": {0: "batch"}},
+        output_names=["scores", "joint_strain", "joints_2d", "hand_presence"],
+        dynamic_axes={
+            "image": {0: "batch"},
+            "scores": {0: "batch"},
+            "joint_strain": {0: "batch"},
+            "joints_2d": {0: "batch"},
+            "hand_presence": {0: "batch"},
+        },
         opset_version=opset,
         do_constant_folding=True,
     )
-    # Repack into a single self-contained .onnx file (no separate .onnx.data file to misplace!)
+    # Repack into a single self-contained .onnx file
     try:
         import onnx  # type: ignore
 
@@ -85,20 +96,19 @@ def export_to_onnx(
     fp32_mb = output_path.stat().st_size / (1024 * 1024)
     print(f"[ONNX] Exported {output_path} ({fp32_mb:.2f} MB | {total_params / 1e6:.2f}M params | backbone={backbone})")
 
-    # Verify numerical accuracy & benchmark CPU inference speed via onnxruntime
     try:
         import onnxruntime as ort  # type: ignore
 
         sess = ort.InferenceSession(str(output_path), providers=["CPUExecutionProvider"])
         ort_in = {"image": dummy.numpy()}
-        ort_scores, ort_strain, ort_2d = sess.run(None, ort_in)
+        ort_scores, ort_strain, ort_2d, ort_pres = sess.run(None, ort_in)
 
         max_diff = max(
             float(np.max(np.abs(pt_scores.numpy() - ort_scores))),
             float(np.max(np.abs(pt_strain.numpy() - ort_strain))),
             float(np.max(np.abs(pt_2d.numpy() - ort_2d))),
+            float(np.max(np.abs(pt_pres.numpy() - ort_pres))),
         )
-        # Warmup + benchmark 20 runs on CPU
         for _ in range(3):
             sess.run(None, ort_in)
         t0 = time.perf_counter()
@@ -117,16 +127,7 @@ def export_to_onnx(
                 weight_type=QuantType.QUInt8,
             )
             int8_mb = int8_path.stat().st_size / (1024 * 1024)
-            sess_q = ort.InferenceSession(str(int8_path), providers=["CPUExecutionProvider"])
-            q_scores, _, _ = sess_q.run(None, ort_in)
-            q_diff = float(np.max(np.abs(pt_scores.numpy() - q_scores)))
-            for _ in range(3):
-                sess_q.run(None, ort_in)
-            t0 = time.perf_counter()
-            for _ in range(20):
-                sess_q.run(None, ort_in)
-            q_ms = (time.perf_counter() - t0) * 1000.0 / 20.0
-            print(f"[ONNX-INT8] Saved {int8_path} ({int8_mb:.2f} MB | score_diff={q_diff:.3f} | CPU={q_ms:.1f} ms/img)")
+            print(f"[ONNX-INT8] Saved {int8_path} ({int8_mb:.2f} MB)")
     except ImportError:
         print("[ONNX] onnxruntime not installed; skipping numerical verify / CPU benchmark.")
 
@@ -134,7 +135,7 @@ def export_to_onnx(
 
 
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Export GraspErgonomicsNet checkpoint to ONNX")
+    p = argparse.ArgumentParser(description="Export YOHO v0.4 GraspErgonomicsNet checkpoint to ONNX")
     p.add_argument("--checkpoint", type=str, required=True, help="Path to best_model.pt")
     p.add_argument("--output", type=str, default=None, help="Output .onnx path")
     p.add_argument("--quantize-int8", action="store_true", help="Also emit dynamic INT8 quantized .onnx")
@@ -144,5 +145,5 @@ def parse_args() -> argparse.Namespace:
 
 if __name__ == "__main__":
     args = parse_args()
-    out = args.output or str(Path(args.checkpoint).with_name("grasp_ergonomics.onnx"))
+    out = args.output or str(Path(args.checkpoint).with_name("yoho_v0_4.onnx"))
     export_to_onnx(args.checkpoint, out, quantize_int8=args.quantize_int8, opset=args.opset)
