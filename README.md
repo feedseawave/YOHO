@@ -26,11 +26,12 @@
 Rather than forcing a single 9M model trained on 32k bare-hand FreiHAND poses to simultaneously solve open-world object rejection, pixel-accurate finger tracking, and biomechanical torque scoring, YOHO v0.4 pairs **two lightweight pretrained Google MediaPipe models (Apache 2.0)** with **our trained 9.12M YOHO ergonomics network** — all mirrored on Hugging Face and cached automatically for zero-config, out-of-the-box use:
 
 - **Stage 1 — Hand Localization (`MediaPipe HandLandmarker`, 7.5 MB, Apache 2.0)**: Automatic `original → 30% BORDER_REPLICATE padded` pass rescues tight close-ups and renders accurate **21- or 42-joint 2D skeletons** (plus sanity-gated 3D joint angles in Python ensemble mode).
-- **Stage 2 — Device Detection & Physical CoM (`EfficientDet-Lite0`, 4.6 MB, Apache 2.0)**: Detects `cell phone` / `remote` bounding boxes to ground **Center-of-Mass (CoM) torque lever arms** directly in real image geometry (visualized as a cyan `CoM` crosshair & dashed lever-arm line) and enforce **ironclad non-hand refusal** (when neither a hand nor a device is present, non-hand scenes like food, desks, or books are rejected immediately with zero hallucinated skeletons).
+- **Stage 2 — Device Detection & CoM Approximation (`EfficientDet-Lite0`, 4.6 MB, Apache 2.0)**: Detects `cell phone` / `remote` bounding boxes to approximate the device **Center-of-Mass (CoM)** from its 2D box center (assuming uniform mass distribution, shown as a cyan `CoM` crosshair & lever-arm line) and provide **dual-stage non-hand filtering** (when neither a hand nor a device is detected, the image is rejected without drawing a skeleton; 10/10 non-hand crops plus 1 standalone phone were rejected in our small local check, though pretrained detectors can still misfire on unusual edge cases).
 - **Stage 3 — YOHO v0.4 Neural Ergonomics Scorer (`yoho_v0_4.onnx`, 9.12M, 35.37 MB, ~10.8 ms/hand CPU)**: Upgraded from v0.3 with **Spatial FPN (`14×14` + `7×7`) + DSNT + joint-attention pooling**, **3D-perspective bright/dark-UI phone synthesis**, **side-bezel thumb stretch gating**, **mask-extracted real-photo hard negatives**, and **dual-hand bilateral CoM counterbalance**. When a phone is detected without visible hand landmarks (e.g., gloves or heavy occlusion), YOHO's `hand_presence` head (`>= 0.78`) separates occluded grasps (score-only visual estimate, skeleton intentionally hidden) from standalone phones on a desk (rejected).
 - **100% Client-Side Browser Demo (`web_demo/`)**: Zero-backend static HTML/JS app using `onnxruntime-web` + MediaPipe WASM + browser Cache API — open one link, drop any photo, zero toggles or installs.
 
 ### 0–10 Biomechanical Dimensions
+> **Label provenance:** FreiHAND contains 3D hand coordinates only (no comfort ratings). All 0–10 training targets and 21-joint strain maps are **deterministic, rule-based heuristic biomechanical proxy scores** computed from FreiHAND 3D joint angles and synthetic phone geometry (`src/ergonomics.py`) — **not human subjective ratings**. To align scores to real user perception, calibrate with 30–100 lab ratings via `src/calibrate.py`.
 1. **Thumb Comfort (`thumb`)** — TMC/MCP abduction, flexion, hyper-extension, and gated cross-palm over-reach;
 2. **Four-Finger Posture (`finger_posture`)** — deviation from neutral functional resting ROM & dorsal hyper-extension;
 3. **Splay & Tendon Synergy (`splay_synergy`)** — inter-finger splay and ring/pinky divergence (*pinky-shelf* compensation);
@@ -53,7 +54,7 @@ flowchart LR
     E --> F["0-10 Comfort + 21-Joint Strain"]
     C -->|"Physical Lever Arm (65%)"| G["Grounded CoM Torque / Bilateral Merge"]
     F --> G
-    B -->|"Exact 2D 21/42-Joint Overlay"| H["Final Overlay + CoM Crosshair + Report"]
+    B -->|"MediaPipe 2D 21/42-Joint Overlay"| H["Final Overlay + CoM Crosshair + Report"]
     G --> H
 ```
 
@@ -61,7 +62,7 @@ flowchart LR
 
 ## Benchmarks (YOHO v0.4)
 
-Trained on leakage-free contiguous 250-pose block splits of **FreiHAND** (20 base epochs @ 78,180 samples/epoch + 5 warm-start polish epochs @ 52,120 samples/epoch with sharp real-photo hard negatives). Evaluated on the **v0.4 wild-framing benchmark** (`±25°` tilt, `0.56–0.80×` scale, random shift, 55% 3D-perspective dark/bright-UI phone occlusion, and 10–12% hard negatives):
+Trained on leakage-free contiguous 250-pose block splits of **FreiHAND** (20 base epochs @ 78,180 samples/epoch + 5 warm-start polish epochs @ 52,120 samples/epoch with sharp real-photo hard negatives). Evaluated on the **v0.4 wild-framing benchmark** (`±25°` tilt, `0.56–0.80×` scale, random shift, 55% 3D-perspective dark/bright-UI phone occlusion, and 10–12% hard negatives). **All regression metrics below measure agreement with the rule-based proxy formula (`src/ergonomics.py`), not correlation against human subjective ratings:**
 
 | Metric | Val (Best, Epoch 25) | Unseen Test Split |
 | :--- | :---: | :---: |
@@ -74,9 +75,9 @@ Trained on leakage-free contiguous 250-pose block splits of **FreiHAND** (20 bas
 | **2D Keypoint MAE (normalized)** | **0.0274** | **0.0268** |
 | **Rank Correlation (Spearman ρ)** | **0.840** | **0.833** |
 | **Linear Correlation (Pearson r)** | **0.844** | **0.841** |
-| **Non-Hand Presence Accuracy** | **1.000** | **1.000** |
+| **Non-Hand Presence Accuracy (in-domain)** | **1.000** | **1.000** |
 
-*Note: v0.3 (`0.579` Val MAE) was evaluated on a simpler centered, dark-glass-only validation split with no non-hand refusal samples. On real-world wild photos (bright UI screens, off-center hands, wide shots, two-hand holds, and non-hand images), v0.4 delivers a substantial leap in localization, scoring stability, and false-positive rejection.*
+*Note: `Non-Hand Presence Accuracy` is measured strictly on in-domain FreiHAND-derived negatives (not open-world scenes). Also note v0.3 (`0.579` Val MAE) was evaluated on a simpler centered, dark-glass-only validation split with no non-hand refusal samples. In practice, combining v0.4 with the 3-stage pipeline yields noticeably more reliable localization and non-hand filtering on real-world photos; a large-scale human-rated wild benchmark is not yet available.*
 
 ![YOHO v0.4 Training Curves](assets/training_curves_v0_4.png)
 
@@ -191,11 +192,13 @@ YOHO/
 
 ## Known Physical Limitations
 
+- **Heuristic Proxy Labels (Not Human Subjective Ratings)**: Training targets are computed by a hand-crafted biomechanical formula over 3D joint angles and synthetic phone geometry (`src/ergonomics.py`), with thresholds informed by general ergonomic resting-posture conventions rather than fitted to a human psychophysics study. Absolute scores should be treated as an interpretable baseline prior until calibrated via `src/calibrate.py`.
+- **2D Uniform-Mass CoM Approximation**: Stage-2 CoM uses the center of the detected 2D `cell phone` / `remote` bounding box, assuming uniform mass distribution. It does not account for real internal mass asymmetry (e.g., heavy camera modules or batteries) or 3D perspective foreshortening.
 - **Standalone Model Boundaries**: `yoho_v0_4.onnx` is trained on 32k FreiHAND bare-hand poses augmented with synthetic phones. If invoked completely standalone without MediaPipe, its `14×14` keypoint head is coarse on tilted/cropped wild grasps and its `hand_presence` head is not an open-world scene classifier. Always use the full 3-stage pipeline (`src/app.py` / `web_demo/`) for real-world photos.
-- **Occluded Skeleton Suppression**: When a device is held under heavy occlusion (e.g., gloves or tight crop) so MediaPipe finds zero hand landmarks, YOHO intentionally hides the 2D skeleton and returns a visual-only comfort estimate (or rejects standalone phones without a supporting hand).
+- **Occluded Finger Compression & Suppression**: On straight-on vertical holds, fingers hidden behind the phone are estimated by MediaPipe and may compress slightly toward the visible edge. When a device is held under heavy occlusion (e.g., gloves or tight crop) so MediaPipe finds zero hand landmarks, YOHO intentionally hides the 2D skeleton and returns a visual-only score estimate (or rejects standalone phones without a visible supporting hand).
 - **Monocular Contact-Force Ambiguity**: From a single 2D front-view RGB image, fingertips hovering 2–5 mm behind a phone bezel can look nearly identical to lightly resting fingers. Measuring hidden contact force requires multi-view capture or tactile pressure sensors.
 - **Static Snapshot**: Evaluates instantaneous grasp kinematics and CoM overhang geometry; actual device mass (e.g., 150 g vs. 260 g) and cumulative fatigue over extended duration are not observable from a single frame.
-- **Browser vs. Python Ensemble Parity**: The browser static demo runs pure YOHO visual scoring + physical device CoM (`~380–620 ms` WASM), while the Python Gradio app defaults to sanity-gated `ensemble` (70% YOHO visual + 30% MediaPipe 3D angles + physical device CoM). Both share identical 2D overlays and physical CoM math (set `mode="visual_only"` in Python for exact parity).
+- **Browser vs. Python Ensemble Parity**: The browser static demo runs YOHO visual scoring + 2D device CoM (`~380–620 ms` WASM on typical desktop CPUs), while the Python Gradio app defaults to sanity-gated `ensemble` (70% YOHO visual + 30% MediaPipe 3D angles + 2D device CoM). Set `mode="visual_only"` in Python to match the browser pipeline (minor rounding differences may remain due to browser canvas vs. OpenCV resizing).
 
 ---
 

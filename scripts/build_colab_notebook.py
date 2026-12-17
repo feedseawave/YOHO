@@ -96,7 +96,7 @@ else:
 !ls -lh /content/data/freihand | head -n 12"""
         ),
         _code_cell(
-            """# 4. Precompute 0-10 biomechanical ground truth & visualize score distribution
+            """# 4. Precompute 0-10 heuristic biomechanical proxy labels & visualize score distribution
 import cv2
 import numpy as np
 import matplotlib.pyplot as plt

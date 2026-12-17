@@ -36,14 +36,16 @@ Because a single 9M model trained solely on 32k bare-hand FreiHAND poses (with s
 | :--- | :---: | :---: | :--- |
 | `yoho_v0_4.onnx` | 35.37 MB | FreiHAND (Research / Non-Commercial) | **9.12M ConvNeXt-Pico Spatial FPN + DSNT**: 0–10 ergonomic comfort, 5 sub-scores, 21-joint strain, visual CoM, and device-gated heavy-occlusion verification |
 | `hand_landmarker.task` | ~7.5 MB | Apache 2.0 (Google MediaPipe) | **Stage-1 Hand Localization** (`orig → 30% pad`): accurate 21/42-joint 2D skeleton overlay and sanity-gated 3D angles (Python ensemble mode) |
-| `efficientdet_lite0.tflite` | 4.60 MB | Apache 2.0 (Google MediaPipe) | **Stage-2 Device Detection**: locates `cell phone` / `remote` boxes for physical CoM lever-arm grounding and ironclad non-hand refusal |
+| `efficientdet_lite0.tflite` | 4.60 MB | Apache 2.0 (Google MediaPipe) | **Stage-2 Device Detection**: locates `cell phone` / `remote` boxes to approximate CoM via the 2D box center (uniform-mass assumption) and support dual-stage non-hand filtering |
 | `yoho_v0_3.onnx` | 33.77 MB | FreiHAND (Research / Non-Commercial) | Archived legacy v0.3 checkpoint (8.71M) |
 
 All three runtime files are mirrored directly in this Hugging Face repository for reliable, single-origin loading with automatic browser Cache API / local disk caching.
 
 ## Standalone `yoho_v0_4.onnx` Benchmarks
 
-Trained on leakage-free 250-pose contiguous block splits of **FreiHAND** (20 base epochs @ 78,180 samples/epoch + 5 warm-start polish epochs @ 52,120 samples/epoch with sharp mask-extracted real-photo hard negatives). Evaluated on the **v0.4 wild-framing benchmark** (`±25°` tilt, `0.56–0.80×` scale, random shift, 55% 3D-perspective dark/bright-UI phone occlusion, and 10–12% hard negatives):
+Trained on leakage-free 250-pose contiguous block splits of **FreiHAND** (20 base epochs @ 78,180 samples/epoch + 5 warm-start polish epochs @ 52,120 samples/epoch with sharp mask-extracted real-photo hard negatives). Evaluated on the **v0.4 wild-framing benchmark** (`±25°` tilt, `0.56–0.80×` scale, random shift, 55% 3D-perspective dark/bright-UI phone occlusion, and 10–12% hard negatives).
+
+> **Label Provenance:** FreiHAND provides 3D hand keypoints only (no comfort ratings). All 0–10 targets are **deterministic, rule-based heuristic biomechanical proxy scores** computed from 3D joint angles and synthetic phone geometry (`src/ergonomics.py`), **not human subjective ratings**. The metrics below measure agreement with that proxy formula (and in-domain negative accuracy), not correlation with human participant ratings.
 
 | Metric | Val (Best, Epoch 25) | Unseen Test Split |
 | :--- | :---: | :---: |
@@ -67,7 +69,9 @@ Given a single `224×224` aspect-preserving (`BORDER_REPLICATE` letterbox) Image
 
 ## Explicit Boundaries & Limitations
 - Intended for **Human Factors / UX / Ergonomics research prototyping** and comparative handheld grasp screening.
-- **2D Skeleton & Open-World Refusal**: When used completely standalone (without MediaPipe), `yoho_v0_4.onnx`'s `14×14` keypoint head is coarse on heavily tilted/cropped wild photos and its `hand_presence` head has limited exposure to out-of-distribution objects (e.g., food/pets). Always use the full 3-stage pipeline in `src/app.py` or `web_demo/` for production/demo reliability.
+- **Heuristic Proxy Labels**: Scores reflect a hand-crafted biomechanical formula over 3D joint angles and synthetic phone geometry (`src/ergonomics.py`), not human subjective ratings. Use `src/calibrate.py` (RidgeCV) with 30–100 lab participant ratings to align to real user perception.
+- **2D Uniform-Mass CoM Approximation**: The runtime device CoM uses the detected 2D bounding-box center and assumes uniform mass distribution (ignoring internal weight asymmetry such as heavy camera modules).
+- **2D Skeleton & Open-World Refusal**: When used completely standalone (without MediaPipe), `yoho_v0_4.onnx`'s `14×14` keypoint head is coarse on heavily tilted/cropped wild photos and its `hand_presence` head has limited exposure to out-of-distribution objects (e.g., food/pets). Always use the full 3-stage pipeline in `src/app.py` or `web_demo/` for real-world photos. On straight-on vertical holds, fingers hidden behind the phone are estimated by MediaPipe and may compress slightly toward the visible edge.
 - **Monocular Contact Force & Mass**: Single-view 2D RGB cannot observe hidden fingertip contact force, actual device mass, or cumulative fatigue over extended use.
 - **Heavy Occlusion**: When a phone is detected without visible hand landmarks (e.g., gloved or tightly cropped hand), the pipeline suppresses the 2D skeleton and clearly labels the output as a visual-only occluded estimate.
 - **License**: `yoho_v0_4.onnx` / `yoho_v0_3.onnx` are strictly **Research / Non-Commercial Only** (FreiHAND, Zimmermann et al., *ICCV 2019*). `hand_landmarker.task` and `efficientdet_lite0.tflite` are redistributed under the **Apache 2.0 License** (Google LLC).

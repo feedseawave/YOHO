@@ -180,9 +180,9 @@
             <summary>How this score is computed &amp; model boundaries</summary>
             <p>
               <strong>1. Hand landmarks:</strong> MediaPipe <code>HandLandmarker</code> (Apache 2.0, original &rarr; 30% padded pass) extracts 21- or 42-joint 2D coordinates.<br />
-              <strong>2. Device &amp; CoM:</strong> MediaPipe <code>EfficientDet-Lite0</code> (Apache 2.0) locates phones/remotes to ground the physical center-of-mass lever arm and reject non-hand scenes.<br />
-              <strong>3. Comfort scoring:</strong> <code>yoho_v0_4.onnx</code> (9.12M ConvNeXt-Pico FPN + DSNT, trained on FreiHAND) predicts 0&ndash;10 comfort, joint strain, and device-gated occlusion checks.<br />
-              <em>Note:</em> Single-view 2D photos cannot observe hidden fingertip contact force, actual device mass, or long-duration fatigue. The browser demo uses visual scoring + physical CoM (the Python app also blends sanity-gated 3D angles).
+              <strong>2. Device &amp; CoM:</strong> MediaPipe <code>EfficientDet-Lite0</code> (Apache 2.0) locates phones/remotes to approximate the center-of-mass lever arm from the 2D box center (uniform-mass assumption) and filter out non-hand scenes.<br />
+              <strong>3. Comfort scoring:</strong> <code>yoho_v0_4.onnx</code> (9.12M ConvNeXt-Pico FPN + DSNT, trained on FreiHAND) predicts 0&ndash;10 heuristic biomechanical proxy scores, joint strain, and device-gated occlusion checks.<br />
+              <em>Note:</em> Training scores are deterministic rule-based biomechanical proxy labels from FreiHAND 3D joint angles (not human subjective ratings; calibrate with lab data via <code>src/calibrate.py</code>). Single-view 2D photos cannot observe hidden fingertip contact force, actual device mass/asymmetry, or long-duration fatigue. The browser demo uses visual scoring + 2D device CoM (the Python app also blends sanity-gated 3D angles).
             </p>
           </details>
         </aside>
