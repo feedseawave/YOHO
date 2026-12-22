@@ -25,28 +25,38 @@ DATASET & PRETRAINED WEIGHTS NOTICE
 ===============================================================================
 All source code in this repository is licensed under the MIT License above.
 
-Pretrained model checkpoints trained on the FreiHAND dataset (Zimmermann et al.,
-ICCV 2019, University of Freiburg) inherit FreiHAND's terms of use:
-- Research and non-commercial purposes only.
-- Commercial use of weights trained on FreiHAND is prohibited unless retrained
-  on commercially licensed or proprietary datasets.
+YOHO v1.0 pretrained model weights (`yoho_det.onnx`, `yoho_biomech.onnx`) and
+archived checkpoints (`yoho_v0_4.onnx`, `yoho_v0_3.onnx`) were trained on
+academic research datasets whose terms restrict downstream weights:
+- FreiHAND (Zimmermann et al., ICCV 2019, University of Freiburg):
+  strictly research and non-commercial use only.
+- COCO-WholeBody v1.0 (Jin et al., ECCV 2020) over MS COCO 2017 images
+  (Lin et al., ECCV 2014): CC-BY-NC-4.0 / research non-commercial terms.
+
+Commercial use of released weights is prohibited unless retrained exclusively
+on commercially licensed or proprietary datasets.
 
 ===============================================================================
-THIRD-PARTY RUNTIME MODELS & DEPENDENCIES
+BIOMECHANICAL PARAMETERS, BACKBONES & RUNTIME ATTRIBUTIONS
 ===============================================================================
-To provide reliable out-of-the-box 2D hand landmark localization, open-world
-non-hand rejection, and device bounding-box detection, the runtime pipeline
-auto-downloads and uses two UNMODIFIED pretrained Google MediaPipe models:
-- HandLandmarker (hand_landmarker.task) — Copyright Google LLC, Apache 2.0
-  Source: https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task
-- EfficientDet-Lite0 ObjectDetector (efficientdet_lite0.tflite) — Copyright Google LLC, Apache 2.0
-  Source: https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite0/int8/1/efficientdet_lite0.tflite
+YOHO v1.0 requires ZERO MediaPipe, ZERO TFLite, and ZERO PyTorch at runtime
+(100% pure ONNX via `onnxruntime` / `onnxruntime-web` + pure NumPy/JS solver):
 
-Training backbone & browser runtime attributions:
-- Backbone weights: convnext_pico.d1_in1k via timm (Ross Wightman / Hugging Face, Apache 2.0)
-- Browser ONNX runtime: onnxruntime-web (Microsoft Corporation, MIT License)
-- Browser MediaPipe runtime: @mediapipe/tasks-vision (Google LLC, Apache 2.0)
+- Musculoskeletal Anatomical Tables (`src/biomechanics.py`, `web_demo/myohand_solver.js`):
+  23-DoF x 39-Muscle peak isometric forces (`F_max`), tendon length ranges, and
+  moment-arm geometry extracted from `MyoSuite / myo_sim` (`myohand_r`,
+  https://github.com/MyoHub/myo_sim, Apache License 2.0), derived from the
+  OpenSim MoBL-ARMS upper-extremity model (Holzbaur et al., Ann Biomed Eng 2005;
+  Saul et al., Comput Methods Biomech Biomed Engin 2015).
+- Training Backbones (`timm`, Ross Wightman / Hugging Face, Apache License 2.0):
+  `mobilenetv3_large_100.ra_in1k` (Stage-1 detector) and
+  `convnext_pico.d1_in1k` (Stage-2 SimCC biomechanics network).
+- Offline 3D Distillation Teacher (training-time only; completely removed from
+  runtime): MediaPipe `HandLandmarker` world landmarks (Google LLC, Apache 2.0)
+  used strictly offline alongside COCO-WholeBody 2D human annotations to lift
+  in-the-wild training crops to 3D for MyoHand equilibrium label generation.
+- Browser Runtime: `onnxruntime-web` (Microsoft Corporation, MIT License).
 - Full Apache License 2.0 text: https://www.apache.org/licenses/LICENSE-2.0
 
-Showcase & example photos in assets/ and web_demo/examples/ are sourced from
-CC0 1.0 Public Domain photography (no personal or private user images).
+Showcase & example photos in `assets/` and `web_demo/examples/` are sourced
+from CC0 1.0 Public Domain photography (no personal or private user images).

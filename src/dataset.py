@@ -1,15 +1,13 @@
-"""FreiHAND dataset loader (YOHO v0.4) with 3D-Perspective Phone Occlusion, Wide Framing & Hard Negatives.
+"""Hand-context crop dataset & MyoHand 39-muscle cache builder for YOHO v1.0 (Stage 2).
 
-Key v0.4 upgrades:
-1. Wild-Photo-Grade Synthetic Smartphone Occlusion (`phone_prob=0.65`):
-   - 4 realistic styles (dark glass, bright white/light App UI, dark media UI, matte back w/ cameras)
-   - 3D perspective homography (`cv2.warpPerspective`) + portrait (65%) & landscape (35%) CoM torque labels.
-2. Wide Translation & Scale Robustness (`shift 0.22`, `scale 0.38-0.90`, `rot +-65 deg`) tailored to
-   YOHO v0.4's translation-equivariant Spatial FPN + DSNT 2D heatmap keypoint head.
-3. Native Hard Negative Sampling (`neg_prob=0.12`): standalone phones without hands, blurred backgrounds,
-   and off-frame visibility filtering (`visible_joints < 8` -> `hand_presence = 0.0`) so YOHO v0.4 learns
-   to cleanly reject non-hand images instead of hallucinating skeletons.
-4. Leakage-free contiguous 250-pose block split across Train (80%) / Val (10%) / Test (10%).
+Key v1.0 upgrades:
+1. True 23-DoF x 39-Muscle MyoHand Musculoskeletal Labels (`scores (6,)`, `muscle_mvc (6,)`, `joint_strain (21,)`).
+2. Stage-1-Aligned `256x256` Hand-Context Square Crop Framing (`1.35x - 2.35x` around tight hand bbox,
+   centered around the `1.80x` inference crop factor) so `yoho_biomech.onnx` achieves sub-pixel `512`-bin
+   SimCC accuracy at ANY camera distance (from 5% wide portraits to 95% macro close-ups).
+3. Explicit `is_right` anatomical handedness supervision (flipped 1 <-> 0 under horizontal flip).
+4. Through-Occlusion 21-Joint Supervision behind 3D-perspective smartphones (`joint_vis = 1.0` across all 21 joints)
+   plus sharp real-background hard negatives (`hand_presence = 0.0`).
 """
 
 from __future__ import annotations
@@ -28,11 +26,12 @@ from torchvision import transforms
 from tqdm import tqdm
 
 from .ergonomics import evaluate_hand_ergonomics, normalize_hand_3d
-from .phone_aug import apply_synthetic_phone_occlusion, synthesize_hard_negative
-
+from .model import POSE_IMG_SIZE
+from .phone_aug import apply_synthetic_phone_occlusion_v1, synthesize_hard_negative
 
 FREIHAND_NUM_UNIQUE_POSES = 32560
-FREIHAND_IMG_SIZE = 224
+FREIHAND_IMG_SIZE = POSE_IMG_SIZE
+INFERENCE_CROP_EXPAND = 1.80  # Canonical square crop expansion around Stage-1 detected hand box
 
 IMAGENET_MEAN = (0.485, 0.456, 0.406)
 IMAGENET_STD = (0.229, 0.224, 0.225)
@@ -48,53 +47,106 @@ def project_3d_to_2d(xyz: np.ndarray, K: np.ndarray) -> np.ndarray:
     return uv.astype(np.float32)
 
 
+def extract_hand_context_crop(
+    img_rgb: np.ndarray,
+    hand_bbox: Tuple[float, float, float, float],
+    out_size: int = POSE_IMG_SIZE,
+    expand: float = INFERENCE_CROP_EXPAND,
+) -> Tuple[np.ndarray, Dict[str, float]]:
+    """Extract a square `expand x` context crop around `hand_bbox=(x1, y1, x2, y2)` with replicate border padding.
+
+    Used identically across Python inference, Browser WebAssembly inference, and Stage-2 dataset construction!
+    """
+    h, w = img_rgb.shape[:2]
+    x1, y1, x2, y2 = hand_bbox
+    cx = 0.5 * (x1 + x2)
+    cy = 0.5 * (y1 + y2)
+    side = max(x2 - x1, y2 - y1, 16.0) * expand
+
+    half = 0.5 * side
+    src_pts = np.array(
+        [[cx - half, cy - half], [cx + half, cy - half], [cx - half, cy + half]],
+        dtype=np.float32,
+    )
+    dst_pts = np.array(
+        [[0.0, 0.0], [float(out_size), 0.0], [0.0, float(out_size)]],
+        dtype=np.float32,
+    )
+    M = cv2.getAffineTransform(src_pts, dst_pts)
+    crop = cv2.warpAffine(
+        img_rgb,
+        M,
+        (out_size, out_size),
+        flags=cv2.INTER_LINEAR,
+        borderMode=cv2.BORDER_REPLICATE,
+    )
+    meta = {
+        "cx": float(cx),
+        "cy": float(cy),
+        "side": float(side),
+        "x0": float(cx - half),
+        "y0": float(cy - half),
+        "out_size": float(out_size),
+    }
+    return crop, meta
+
+
+def map_crop_uv_to_image(uv_norm: np.ndarray, crop_meta: Dict[str, float]) -> np.ndarray:
+    """Map `(21, 2)` `[0, 1]` crop keypoints back to full-image pixel coordinates."""
+    uv = np.asarray(uv_norm, dtype=np.float32)
+    out = np.empty_like(uv)
+    out[:, 0] = crop_meta["x0"] + uv[:, 0] * crop_meta["side"]
+    out[:, 1] = crop_meta["y0"] + uv[:, 1] * crop_meta["side"]
+    return out
+
+
 def build_or_load_ergonomics_cache(
     data_root: str | Path,
     cache_path: Optional[str | Path] = None,
 ) -> Dict[str, np.ndarray]:
-    """Compute (or load cached) YOHO v0.4 biomechanical 0-10 labels for all 32,560 FreiHAND poses."""
+    """Compute (or load cached) YOHO v1.0 MyoHand 39-muscle labels for all 32,560 FreiHAND poses."""
     data_root = Path(data_root)
     if cache_path is None:
-        cache_path = data_root / "freihand_ergonomics_0_10_v4_cache.npz"
+        cache_path = data_root / "freihand_ergonomics_v1_myohand_cache.npz"
     else:
         cache_path = Path(cache_path)
 
     if cache_path.exists():
         loaded = np.load(cache_path)
-        if "scores" in loaded and loaded["scores"].shape[1] == 6:
+        if "scores" in loaded and "muscle_mvc" in loaded and loaded["scores"].shape[1] == 6:
             return {k: loaded[k] for k in loaded.files}
 
     xyz_file = data_root / "training_xyz.json"
     k_file = data_root / "training_K.json"
     if not xyz_file.exists() or not k_file.exists():
-        raise FileNotFoundError(
-            f"Could not find training_xyz.json / training_K.json under {data_root}. "
-            "Please unzip FreiHAND_pub_v2.zip into this directory first."
-        )
+        raise FileNotFoundError(f"Could not find training_xyz.json / training_K.json under {data_root}.")
 
-    print(f"[Dataset] Loading {xyz_file} and computing YOHO v0.4 0-10 biomechanical labels...")
+    print(f"[Dataset] Computing YOHO v1.0 23-DoF x 39-Muscle MyoHand labels for {xyz_file}...")
     with open(xyz_file, "r", encoding="utf-8") as f:
         xyz_list = json.load(f)
     with open(k_file, "r", encoding="utf-8") as f:
         k_list = json.load(f)
 
     n = len(xyz_list)
-    scores = np.zeros((n, 6), dtype=np.float32)       # [overall, thumb, finger, splay, arch, com_balance]
+    scores = np.zeros((n, 6), dtype=np.float32)
+    muscle_mvc = np.zeros((n, 6), dtype=np.float32)
     joint_strain = np.zeros((n, 21), dtype=np.float32)
     joints_3d_norm = np.zeros((n, 21, 3), dtype=np.float32)
     joints_2d_px = np.zeros((n, 21, 2), dtype=np.float32)
 
-    for i in tqdm(range(n), desc="Computing YOHO v0.4 0-10 ergonomics labels"):
+    for i in tqdm(range(n), desc="Solving 39-muscle MyoHand equilibrium on FreiHAND"):
         xyz = np.asarray(xyz_list[i], dtype=np.float32)
         K = np.asarray(k_list[i], dtype=np.float32)
         ev = evaluate_hand_ergonomics(xyz, handedness="right", com_balance=None)
         scores[i] = ev.as_score_vector()
+        muscle_mvc[i] = ev.muscle_group_mvc
         joint_strain[i] = ev.joint_strain
         joints_3d_norm[i] = normalize_hand_3d(xyz)
         joints_2d_px[i] = project_3d_to_2d(xyz, K)
 
     cache = {
         "scores": scores,
+        "muscle_mvc": muscle_mvc,
         "joint_strain": joint_strain,
         "joints_3d_norm": joints_3d_norm,
         "joints_2d_px": joints_2d_px,
@@ -103,7 +155,8 @@ def build_or_load_ergonomics_cache(
     np.savez_compressed(cache_path, **cache)
     print(
         f"[Dataset] Cached {n} poses to {cache_path} | "
-        f"Bare-hand Overall 0-10 mean={scores[:, 0].mean():.2f}, std={scores[:, 0].std():.2f}"
+        f"Overall 0-10 mean={scores[:, 0].mean():.2f}, std={scores[:, 0].std():.2f} | "
+        f"Mean group %MVC={muscle_mvc.mean():.1f}%"
     )
     return cache
 
@@ -121,18 +174,20 @@ def _resolve_rgb_dir_and_format(data_root: Path) -> Tuple[Path, int]:
     return rgb_dir, len(jpgs[0].stem)
 
 
-def _apply_geometry_aug(
+def _apply_hand_centered_crop_aug(
     img_np: np.ndarray,
     uv_px: np.ndarray,
     xyz_norm: np.ndarray,
+    out_size: int,
     rng: np.random.Generator,
-    max_rot_deg: float = 45.0,
-    scale_range: Tuple[float, float] = (0.42, 1.05),
-    shift_frac: float = 0.20,
+    expand_range: Tuple[float, float] = (1.38, 2.35),
+    shift_frac: float = 0.14,
+    max_rot_deg: float = 52.0,
     allow_hflip: bool = True,
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Geometry-consistent affine + optional left/right horizontal flip augmentation."""
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, float]:
+    """Warp hand around its tight bounding box to `out_size x out_size` matching Stage-1 crop framing."""
     h, w = img_np.shape[:2]
+    is_right = 1.0
 
     if allow_hflip and float(rng.random()) < 0.5:
         img_np = np.ascontiguousarray(img_np[:, ::-1, :])
@@ -140,19 +195,27 @@ def _apply_geometry_aug(
         uv_px[:, 0] = (w - 1.0) - uv_px[:, 0]
         xyz_norm = xyz_norm.copy()
         xyz_norm[:, 0] = -xyz_norm[:, 0]
+        is_right = 0.0
 
+    x1, y1 = float(uv_px[:, 0].min()), float(uv_px[:, 1].min())
+    x2, y2 = float(uv_px[:, 0].max()), float(uv_px[:, 1].max())
+    # Add anatomical finger pad around joint centers (~12% of joint span) to get true skin bbox
+    raw_span = max(x2 - x1, y2 - y1, 24.0)
+    skin_span = raw_span * 1.18
+    cx = 0.5 * (x1 + x2) + float(rng.uniform(-shift_frac, shift_frac)) * skin_span
+    cy = 0.5 * (y1 + y2) + float(rng.uniform(-shift_frac, shift_frac)) * skin_span
+
+    expand = float(rng.uniform(expand_range[0], expand_range[1]))
+    crop_side = skin_span * expand
+    scale = float(out_size) / max(crop_side, 8.0)
     angle_deg = float(rng.uniform(-max_rot_deg, max_rot_deg))
-    scale = float(rng.uniform(scale_range[0], scale_range[1]))
-    tx = float(rng.uniform(-shift_frac, shift_frac)) * w
-    ty = float(rng.uniform(-shift_frac, shift_frac)) * h
 
-    center = (w * 0.5, h * 0.5)
-    M = cv2.getRotationMatrix2D(center, angle_deg, scale)
-    M[0, 2] += tx
-    M[1, 2] += ty
+    M = cv2.getRotationMatrix2D((cx, cy), angle_deg, scale)
+    M[0, 2] += out_size * 0.5 - cx
+    M[1, 2] += out_size * 0.5 - cy
 
-    border = cv2.BORDER_REFLECT_101 if float(rng.random()) < 0.7 else cv2.BORDER_REPLICATE
-    warped = cv2.warpAffine(img_np, M, (w, h), flags=cv2.INTER_LINEAR, borderMode=border)
+    border = cv2.BORDER_REPLICATE if float(rng.random()) < 0.65 else cv2.BORDER_REFLECT_101
+    warped = cv2.warpAffine(img_np, M, (out_size, out_size), flags=cv2.INTER_LINEAR, borderMode=border)
 
     ones = np.ones((uv_px.shape[0], 1), dtype=np.float32)
     uv_aug = (np.concatenate([uv_px, ones], axis=1) @ M.T).astype(np.float32)
@@ -161,11 +224,10 @@ def _apply_geometry_aug(
     c, s = math.cos(rad), math.sin(rad)
     rz = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]], dtype=np.float32)
     xyz_aug = (xyz_norm @ rz.T).astype(np.float32)
-    return warped, uv_aug, xyz_aug
+    return warped, uv_aug, xyz_aug, is_right
 
 
 def _apply_wild_camera_aug(img_rgb: np.ndarray, rng: np.random.Generator) -> np.ndarray:
-    """Apply subtle real-world camera artifacts (directional vignette + JPEG compression)."""
     out = img_rgb
     if float(rng.random()) < 0.25:
         h, w = out.shape[:2]
@@ -173,11 +235,10 @@ def _apply_wild_camera_aug(img_rgb: np.ndarray, rng: np.random.Generator) -> np.
         cx = float(rng.uniform(0.25, 0.75)) * w
         cy = float(rng.uniform(0.25, 0.75)) * h
         dist2 = ((xx - cx) / max(w, 1)) ** 2 + ((yy - cy) / max(h, 1)) ** 2
-        strength = float(rng.uniform(0.18, 0.48))
-        vig = np.clip(1.0 - strength * dist2, 0.45, 1.0)[..., None]
+        vig = np.clip(1.0 - float(rng.uniform(0.18, 0.45)) * dist2, 0.48, 1.0)[..., None]
         out = np.clip(out.astype(np.float32) * vig, 0.0, 255.0).astype(np.uint8)
-    if float(rng.random()) < 0.20:
-        quality = int(rng.integers(50, 90))
+    if float(rng.random()) < 0.22:
+        quality = int(rng.integers(48, 90))
         ok, enc = cv2.imencode(".jpg", cv2.cvtColor(out, cv2.COLOR_RGB2BGR), [int(cv2.IMWRITE_JPEG_QUALITY), quality])
         if ok:
             dec = cv2.imdecode(enc, cv2.IMREAD_COLOR)
@@ -187,18 +248,18 @@ def _apply_wild_camera_aug(img_rgb: np.ndarray, rng: np.random.Generator) -> np.
 
 
 class FreiHANDErgonomicsDataset(Dataset):
-    """FreiHAND YOHO v0.4 Dataset with 3D-Perspective Phone Occlusion, Wide Framing & Hard Negatives."""
+    """FreiHAND YOHO v1.0 Dataset with MyoHand %MVC, Stage-1-Aligned Crops & 3D Phone Occlusion."""
 
     def __init__(
         self,
         data_root: str | Path,
         split: str = "train",
-        img_size: int = 224,
+        img_size: int = POSE_IMG_SIZE,
         bg_versions: Tuple[int, ...] = (0, 1, 2, 3),
         block_size: int = 250,
         phone_prob: float = 0.65,
         eval_phone_prob: float = 0.55,
-        neg_prob: float = 0.12,
+        neg_prob: float = 0.10,
         eval_neg_prob: float = 0.10,
         max_samples: Optional[int] = None,
         cache_path: Optional[str | Path] = None,
@@ -217,6 +278,7 @@ class FreiHANDErgonomicsDataset(Dataset):
         cache = build_or_load_ergonomics_cache(self.data_root, cache_path=cache_path)
 
         self.scores = cache["scores"]
+        self.muscle_mvc = cache["muscle_mvc"]
         self.joint_strain = cache["joint_strain"]
         self.joints_3d_norm = cache["joints_3d_norm"]
         self.joints_2d_px = cache["joints_2d_px"]
@@ -246,8 +308,8 @@ class FreiHANDErgonomicsDataset(Dataset):
             self.samples = self.samples[::step][:max_samples]
 
         self.color_aug = transforms.Compose([
-            transforms.ColorJitter(brightness=0.28, contrast=0.28, saturation=0.22, hue=0.04),
-            transforms.RandomApply([transforms.GaussianBlur(kernel_size=3, sigma=(0.1, 1.3))], p=0.22),
+            transforms.ColorJitter(brightness=0.28, contrast=0.28, saturation=0.24, hue=0.04),
+            transforms.RandomApply([transforms.GaussianBlur(kernel_size=3, sigma=(0.1, 1.3))], p=0.20),
         ])
         self.to_tensor = transforms.Compose([
             transforms.ToTensor(),
@@ -264,23 +326,25 @@ class FreiHANDErgonomicsDataset(Dataset):
         if img_bgr is None:
             raise RuntimeError(f"Failed to read image: {img_path}")
         img_rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
-        orig_h, orig_w = img_rgb.shape[:2]
 
         uv_px = self.joints_2d_px[pid].copy()
         xyz_norm = self.joints_3d_norm[pid].copy()
-        scores = self.scores[pid].copy()        # (6,)
-        strain = self.joint_strain[pid].copy()  # (21,)
+        scores = self.scores[pid].copy()
+        mvc = self.muscle_mvc[pid].copy()
+        strain = self.joint_strain[pid].copy()
 
-        if orig_h != self.img_size or orig_w != self.img_size:
-            img_rgb = cv2.resize(img_rgb, (self.img_size, self.img_size), interpolation=cv2.INTER_LINEAR)
-            uv_px[:, 0] *= self.img_size / float(orig_w)
-            uv_px[:, 1] *= self.img_size / float(orig_h)
-
-        # Deterministic RNG for val/test so evaluation is 100% reproducible
         rng = np.random.default_rng() if self.split == "train" else np.random.default_rng(200000 + pid)
 
-        # 1. Hard negative branch (sharp real-photo hand-free backgrounds + standalone phones -> hand_presence = 0.0)
+        # 1. Hard negative branch
         if float(rng.random()) < self.neg_prob:
+            orig_h, orig_w = img_rgb.shape[:2]
+            if (orig_h, orig_w) != (self.img_size, self.img_size):
+                img_rs = cv2.resize(img_rgb, (self.img_size, self.img_size), interpolation=cv2.INTER_LINEAR)
+                uv_rs = uv_px.copy()
+                uv_rs[:, 0] *= self.img_size / float(orig_w)
+                uv_rs[:, 1] *= self.img_size / float(orig_h)
+            else:
+                img_rs, uv_rs = img_rgb, uv_px
             hand_mask = None
             if self.mask_dir is not None:
                 mp = self.mask_dir / f"{pid:0{self.pad_width}d}.jpg"
@@ -290,7 +354,7 @@ class FreiHANDErgonomicsDataset(Dataset):
                         if m_gray.shape[:2] != (self.img_size, self.img_size):
                             m_gray = cv2.resize(m_gray, (self.img_size, self.img_size), interpolation=cv2.INTER_NEAREST)
                         hand_mask = m_gray
-            neg_rgb = synthesize_hard_negative(img_rgb, rng=rng, uv_px=uv_px, hand_mask=hand_mask)
+            neg_rgb = synthesize_hard_negative(img_rs, rng=rng, uv_px=uv_rs, hand_mask=hand_mask)
             if self.split == "train":
                 neg_rgb = _apply_wild_camera_aug(neg_rgb, rng)
                 pil_img = self.color_aug(Image.fromarray(neg_rgb))
@@ -299,62 +363,44 @@ class FreiHANDErgonomicsDataset(Dataset):
             return {
                 "image": self.to_tensor(pil_img),
                 "scores": torch.zeros(6, dtype=torch.float32),
+                "muscle_mvc": torch.zeros(6, dtype=torch.float32),
                 "has_com_label": torch.tensor(0.0, dtype=torch.float32),
+                "has_3d_label": torch.tensor(0.0, dtype=torch.float32),
+                "has_ergo_label": torch.tensor(0.0, dtype=torch.float32),
+                "has_handedness": torch.tensor(0.0, dtype=torch.float32),
                 "hand_presence": torch.tensor(0.0, dtype=torch.float32),
+                "is_right": torch.tensor(1.0, dtype=torch.float32),
                 "joint_strain": torch.zeros(21, dtype=torch.float32),
                 "joints_3d": torch.zeros((21, 3), dtype=torch.float32),
                 "joints_2d": torch.full((21, 2), 0.5, dtype=torch.float32),
-                "pose_id": torch.tensor(pid, dtype=torch.long),
+                "joint_vis": torch.zeros(21, dtype=torch.float32),
             }
 
-        # 2. Positive grasp branch (bare hand or synthetic 3D-perspective phone occlusion)
+        # 2. Positive Stage-1-aligned hand-context crop branch
         use_phone = float(rng.random()) < self.phone_prob
         if self.split == "train":
-            scale_rng = (0.38, 0.90) if use_phone else (0.45, 1.05)
-            shift_f = 0.22 if use_phone else 0.18
-            max_rot = 65.0 if use_phone else 45.0
-            img_rgb, uv_px, xyz_norm = _apply_geometry_aug(
-                img_rgb, uv_px, xyz_norm, rng=rng,
-                max_rot_deg=max_rot, scale_range=scale_rng, shift_frac=shift_f, allow_hflip=True,
+            exp_rng = (1.42, 2.40) if use_phone else (1.32, 2.25)
+            img_rgb, uv_px, xyz_norm, is_right = _apply_hand_centered_crop_aug(
+                img_rgb, uv_px, xyz_norm, out_size=self.img_size, rng=rng,
+                expand_range=exp_rng, shift_frac=0.14, max_rot_deg=55.0, allow_hflip=True,
             )
-            if use_phone and float(rng.random()) < 0.45:
-                dy = float(rng.uniform(0.03, 0.16)) * self.img_size
-                dx = float(rng.uniform(-0.10, 0.10)) * self.img_size
-                M_shift = np.float32([[1, 0, dx], [0, 1, dy]])
-                img_rgb = cv2.warpAffine(
-                    img_rgb, M_shift, (self.img_size, self.img_size), borderMode=cv2.BORDER_REFLECT_101
-                )
-                uv_px[:, 0] += dx
-                uv_px[:, 1] += dy
-        elif use_phone:
-            # Deterministic varied framing on val/test to measure true off-center/tilted robustness
-            val_rot = float(rng.uniform(-25.0, 25.0))
-            val_scale = float(rng.uniform(0.56, 0.80))
-            val_tx = float(rng.uniform(-0.12, 0.12)) * self.img_size
-            val_ty = float(rng.uniform(-0.04, 0.16)) * self.img_size
-            M_val = cv2.getRotationMatrix2D((self.img_size * 0.5, self.img_size * 0.5), val_rot, val_scale)
-            M_val[0, 2] += val_tx
-            M_val[1, 2] += val_ty
-            img_rgb = cv2.warpAffine(
-                img_rgb, M_val, (self.img_size, self.img_size), borderMode=cv2.BORDER_REFLECT_101
+        else:
+            exp_rng = (1.65, 1.98) if use_phone else (1.58, 1.92)
+            img_rgb, uv_px, xyz_norm, is_right = _apply_hand_centered_crop_aug(
+                img_rgb, uv_px, xyz_norm, out_size=self.img_size, rng=rng,
+                expand_range=exp_rng, shift_frac=0.06, max_rot_deg=22.0, allow_hflip=True,
             )
-            ones = np.ones((uv_px.shape[0], 1), dtype=np.float32)
-            uv_px = (np.concatenate([uv_px, ones], axis=1) @ M_val.T).astype(np.float32)
-            rad = math.radians(-val_rot)
-            c, s = math.cos(rad), math.sin(rad)
-            rz = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]], dtype=np.float32)
-            xyz_norm = (xyz_norm @ rz.T).astype(np.float32)
 
-        # Visibility check: if heavy shift/zoom pushed almost the entire hand out of frame, mark negative
         in_x = (uv_px[:, 0] >= 0.0) & (uv_px[:, 0] <= float(self.img_size))
         in_y = (uv_px[:, 1] >= 0.0) & (uv_px[:, 1] <= float(self.img_size))
-        visible_count = int(np.sum(in_x & in_y))
+        in_frame = (in_x & in_y).astype(np.float32)
+        visible_count = int(np.sum(in_frame))
         hand_presence = 1.0 if visible_count >= 8 else 0.0
 
         has_com_label = 0.0
         if use_phone and hand_presence > 0.5:
-            img_rgb, scores, strain, _ = apply_synthetic_phone_occlusion(
-                img_rgb, uv_px, scores, strain, rng=rng
+            img_rgb, scores, mvc, strain, _, _ = apply_synthetic_phone_occlusion_v1(
+                img_rgb, uv_px, xyz_norm, scores, mvc, strain, is_right=(is_right > 0.5), rng=rng
             )
             has_com_label = 1.0
 
@@ -364,16 +410,21 @@ class FreiHANDErgonomicsDataset(Dataset):
         else:
             pil_img = Image.fromarray(img_rgb)
 
-        img_tensor = self.to_tensor(pil_img)
         uv_norm = np.clip(uv_px / float(self.img_size), 0.0, 1.0).astype(np.float32)
+        joint_vis = in_frame if hand_presence > 0.5 else np.zeros(21, dtype=np.float32)
 
         return {
-            "image": img_tensor,
-            "scores": torch.from_numpy(scores),                       # (6,) in [0, 10]
+            "image": self.to_tensor(pil_img),
+            "scores": torch.from_numpy(scores),
+            "muscle_mvc": torch.from_numpy(mvc),
             "has_com_label": torch.tensor(has_com_label, dtype=torch.float32),
+            "has_3d_label": torch.tensor(hand_presence, dtype=torch.float32),
+            "has_ergo_label": torch.tensor(hand_presence, dtype=torch.float32),
+            "has_handedness": torch.tensor(hand_presence, dtype=torch.float32),
             "hand_presence": torch.tensor(hand_presence, dtype=torch.float32),
-            "joint_strain": torch.from_numpy(strain),                 # (21,) in [0, 1]
-            "joints_3d": torch.from_numpy(xyz_norm),                  # (21, 3)
-            "joints_2d": torch.from_numpy(uv_norm),                   # (21, 2) in [0, 1]
-            "pose_id": torch.tensor(pid, dtype=torch.long),
+            "is_right": torch.tensor(is_right, dtype=torch.float32),
+            "joint_strain": torch.from_numpy(strain),
+            "joints_3d": torch.from_numpy(xyz_norm),
+            "joints_2d": torch.from_numpy(uv_norm),
+            "joint_vis": torch.from_numpy(joint_vis),
         }

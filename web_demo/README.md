@@ -8,16 +8,16 @@ pinned: false
 license: mit
 models:
   - feedseawave/YOHO
-short_description: Handheld grasp comfort (0-10) & CoM torque in browser WASM
+short_description: Pure-ONNX 39-muscle MyoHand %MVC & mass-discomfort bar WASM
 ---
 
-# YOHO (You Only Hold Once) v0.4 — Live Browser Demo
+# YOHO (You Only Hold Once) v1.0 — Pure-ONNX Live Browser Demo
 
-Interactive, 100% client-side, zero-config handheld grasp ergonomics evaluator powered by an honest **3-stage hybrid WebAssembly pipeline**:
+Interactive, **100% client-side, zero-MediaPipe** handheld grasp ergonomics & musculoskeletal load evaluator powered exclusively by **`onnxruntime-web` (WebAssembly)** and our **23-DoF × 39-Muscle MyoHand static-equilibrium solver**:
 
-1. **Hand Localization (MediaPipe `HandLandmarker`, Apache 2.0)** — automatic original → 30% padded detection for accurate 21- or 42-joint 2D landmarks on close-ups, wide shots, and two-hand holds.
-2. **Device Detection & CoM Approximation (MediaPipe `EfficientDet-Lite0`, Apache 2.0)** — detects `cell phone` / `remote` bounding boxes to approximate the center-of-mass (CoM) lever arm from the 2D box center (uniform-mass assumption) and support dual-stage non-hand filtering.
-3. **Ergonomic Comfort & Occlusion Scorer (`yoho_v0_4.onnx`, 9.12M ConvNeXt-Pico FPN + DSNT)** — runs via `onnxruntime-web` (WASM) to predict 0–10 heuristic biomechanical proxy scores, 21-joint strain load, and device-gated heavy-occlusion estimates. Training labels are computed from FreiHAND 3D joint angles and synthetic phone geometry (`src/ergonomics.py`), not human subjective ratings.
+1. **Stage 1 — Pure-ONNX Hand & Device Detector (`yoho_det.onnx`, 4.58M / 17.5 MB)** — multi-scale anchor-free `MobileNetV3-Large + BiFPN/PANet` detecting single/dual hands (`hand`) and handheld devices (`device`), cleanly refusing non-hand scenes and standalone desk phones.
+2. **Stage 2 — Pure-ONNX 512-Bin SimCC + Biomechanics (`yoho_biomech.onnx`, 10.76M / 41.2 MB)** — `ConvNeXt-Pico + 64×64 FPN + 512-bin SimCC` predicting sub-pixel 21/42-joint 2D skeletons, 3D pose, 6-group muscle `%MVC`, 0–10 comfort scores, and second-stage `hand_presence` verification.
+3. **Stage 3 — Live 60 FPS Newtonian Mechanics, Rohmert Endurance & Mass Discomfort Threshold Bar (`myohand_solver.js`, `< 2 ms` sweep)** — outputs pure physical quantities (**Peak `%MVC`**, **6 anatomical muscle groups** against Rohmert's `15% MVC` sustained limit, **Tipping Torque `N·m`**, **Lever Arm `mm`**, **Anti-Slip Clamp `N`**, and **Rohmert sustained hold `min`**), flags **potential discomfort** objectively when multiple thresholds are exceeded, and paints an interactive **Green / Amber / Red mass-tolerance bar (`60–650 g`)** showing the exact gram weight where discomfort begins as you drag **Device Mass** or **Hardware CoM Shift**.
 
-- **Zero Server Uploads**: All inference runs locally inside your browser tab; all 3 model files are fetched from `feedseawave/YOHO` and cached in the browser Cache API.
+- **Zero MediaPipe / Zero Server Uploads**: Photos never leave your browser tab; both ONNX models are fetched from `feedseawave/YOHO` and cached via the browser Cache API.
 - **Model & Source Code**: [Hugging Face `feedseawave/YOHO`](https://huggingface.co/feedseawave/YOHO) · [GitHub `feedseawave/YOHO`](https://github.com/feedseawave/YOHO)

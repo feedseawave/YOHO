@@ -1,23 +1,24 @@
-"""Interactive Gradio web app for YOHO (You Only Hold Once) v0.4 — Single & Dual-Hand Grasp Ergonomics Evaluator.
+"""Interactive Gradio web app & Pure-ONNX Inference Engine for YOHO v1.0 — Musculoskeletal Grasp Evaluator.
 
-Supports BOTH inference backends & model generations seamlessly:
-  - `.onnx` (RECOMMENDED for CPU-only machines — zero PyTorch needed, ~11-15 ms/hand!)
-  - `.pt`   (PyTorch checkpoint trained on GPU)
-  - Supports both 4-output YOHO v0.4 (with native `hand_presence` rejection) and 3-output v0.3 checkpoints.
-
-Key v0.4 Pipeline Features:
-  - Automatic 0 / 1 / 2-Hand Routing:
-      * 2 hands detected -> dual-hand isolated crops -> 42-joint X-ray overlay + Left/Right/Combined 0-10 scores
-        with bilateral CoM counterbalance!
-      * 1 hand detected  -> smart adaptive wide crop on far/off-center shots; full letterbox on close-ups!
-      * 0 hands detected -> occlusion-robust YOHO rescue if `hand_presence >= 0.48`, otherwise clean refusal!
-  - Optional MediaPipe 3D Sanity-Gated Ensemble & Few-Shot Lab Subjective Calibration.
+100% MediaPipe-Free & Zero-PyTorch Runtime:
+  - Stage 1 (`models/yoho_det.onnx`, ~4.5M anchor-free BiFPN):
+      Detects `0 / 1 / 2` human hands + handheld `device` boxes across wide shots and macro close-ups,
+      rejecting open-world non-hand scenes (food/croissants, cups, laptops, desks, standalone phones).
+  - Stage 2 (`models/yoho_biomech.onnx`, ~10.7M ConvNeXt-Pico 64x64 FPN + 512-bin SimCC):
+      Predicts sub-pixel 21/42-joint 2D skeletons, 3D palm-normalized skeletons, 6-group MyoHand `%MVC`
+      muscle activations, 0-10 musculoskeletal comfort scores, 21-joint load, handedness, and a second
+      independent `hand_presence` verification gate.
+  - Stage 3 (`src/biomechanics.py`, 23-DoF x 39-Muscle MyoHand Static Equilibrium):
+      Couples predicted 3D pose + detected device CoM lever arm + user-configurable `device_mass_g`
+      (default `200 g`) and `com_shift_ratio` to compute Newtonian tipping torque (`N*m`), required
+      anti-slip clamping force (`N`), `%MVC` recruitment across 39 hand/wrist muscles, and calibrated 0-10 scores.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import math
 import tempfile
 import time
 from pathlib import Path
@@ -29,6 +30,25 @@ import numpy as np
 import pandas as pd
 from PIL import Image
 
+from .biomechanics import (
+    DEFAULT_DEVICE_MASS_G,
+    MUSCLE_GROUP_LABELS,
+    MUSCLE_GROUP_NAMES,
+    DeviceMechanicsSpec,
+    assess_discomfort_risk,
+    format_rohmert_endurance,
+    rohmert_endurance_min,
+    solve_device_com_mechanics,
+    sweep_mass_discomfort_thresholds,
+)
+from .inference_utils import (
+    DET_IMG_SIZE,
+    INFERENCE_CROP_EXPAND,
+    decode_detector_outputs,
+    extract_hand_context_crop,
+    letterbox_for_detector,
+    map_crop_uv_to_image,
+)
 from .ergonomics import (
     HAND_BONES,
     JOINT_NAMES,
@@ -38,7 +58,6 @@ from .ergonomics import (
     combine_dual_hand_ergonomics,
     combine_overall_comfort,
     comfort_level,
-    compute_com_balance_score,
     evaluate_hand_ergonomics,
     generate_ergonomic_advice,
 )
@@ -46,28 +65,23 @@ from .ergonomics import (
 IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32).reshape(3, 1, 1)
 IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32).reshape(3, 1, 1)
 
-HAND_LANDMARKER_URLS = (
-    "https://huggingface.co/feedseawave/YOHO/resolve/main/hand_landmarker.task",
-    "https://storage.googleapis.com/mediapipe-models/hand_landmarker/"
-    "hand_landmarker/float16/1/hand_landmarker.task",
-)
-DEVICE_DETECTOR_URLS = (
-    "https://huggingface.co/feedseawave/YOHO/resolve/main/efficientdet_lite0.tflite",
-    "https://storage.googleapis.com/mediapipe-models/object_detector/"
-    "efficientdet_lite0/int8/1/efficientdet_lite0.tflite",
-)
+DEFAULT_BIOMECH_ONNX_REL = Path("models/yoho_biomech.onnx")
+DEFAULT_DET_ONNX_REL = Path("models/yoho_det.onnx")
 
-DEFAULT_ONNX_REL_PATH = Path("models/yoho_v0_4.onnx")
-DEFAULT_ONNX_RELEASE_URLS = (
+BIOMECH_RELEASE_URLS = (
+    "https://huggingface.co/feedseawave/YOHO/resolve/main/yoho_biomech.onnx",
+    "https://github.com/feedseawave/YOHO/releases/download/v1.0.0/yoho_biomech.onnx",
     "https://huggingface.co/feedseawave/YOHO/resolve/main/yoho_v0_4.onnx",
     "https://github.com/feedseawave/YOHO/releases/download/v0.4.0/yoho_v0_4.onnx",
-    "https://huggingface.co/feedseawave/YOHO/resolve/main/yoho_v0_3.onnx",
-    "https://github.com/feedseawave/YOHO/releases/download/v0.3.0/yoho_v0_3.onnx",
+)
+DET_RELEASE_URLS = (
+    "https://huggingface.co/feedseawave/YOHO/resolve/main/yoho_det.onnx",
+    "https://github.com/feedseawave/YOHO/releases/download/v1.0.0/yoho_det.onnx",
 )
 
 
 def _download_first_available(dest: Path, urls: Tuple[str, ...]) -> Path:
-    """Atomically download an asset from the first reachable mirror."""
+    """Atomically download an ONNX weight file from the first reachable mirror."""
     if dest.exists() and dest.stat().st_size > 100_000:
         return dest
     import urllib.request
@@ -76,6 +90,8 @@ def _download_first_available(dest: Path, urls: Tuple[str, ...]) -> Path:
     tmp = dest.with_name(dest.name + ".part")
     last_exc: Optional[Exception] = None
     for url in urls:
+        if dest.name not in url:
+            continue
         try:
             print(f"[YOHO] Downloading {dest.name} from {url} ...")
             urllib.request.urlretrieve(url, str(tmp))
@@ -86,248 +102,146 @@ def _download_first_available(dest: Path, urls: Tuple[str, ...]) -> Path:
             tmp.unlink(missing_ok=True)
             last_exc = exc
             print(f"[YOHO] Mirror failed ({exc}); trying next...")
-    raise RuntimeError(f"Failed to download {dest.name} from all mirrors: {last_exc}") from last_exc
+    raise RuntimeError(f"Failed to download {dest.name} from mirrors: {last_exc}") from last_exc
 
 
 def ensure_checkpoint(
-    checkpoint_path: str | Path,
-    download_urls: Tuple[str, ...] = DEFAULT_ONNX_RELEASE_URLS,
+    checkpoint_path: str | Path = DEFAULT_BIOMECH_ONNX_REL,
+    download_urls: Tuple[str, ...] = BIOMECH_RELEASE_URLS,
 ) -> Path:
-    """Return local checkpoint path, auto-downloading pretrained YOHO ONNX if absent."""
+    """Return local biomech checkpoint path, auto-downloading pretrained YOHO ONNX if absent."""
     path = Path(checkpoint_path)
     if path.exists():
         return path
-    # Also check legacy v0.3 local path before downloading if default was requested
-    legacy = Path("models/yoho_v0_3.onnx")
-    if path == DEFAULT_ONNX_REL_PATH and legacy.exists():
-        return legacy
-    if path.suffix.lower() == ".onnx" and path.name in ("yoho_v0_4.onnx", "yoho_v0_3.onnx"):
-        import urllib.request
-
-        path.parent.mkdir(parents=True, exist_ok=True)
-        print(f"[YOHO] Checkpoint not found at {path}. Downloading pretrained YOHO ONNX (~35 MB)...")
-        tmp_path = path.with_suffix(".onnx.part")
-        last_exc: Optional[Exception] = None
-        for url in download_urls:
-            if path.name not in url:
-                continue
-            print(f"[YOHO] Trying: {url}")
-            try:
-                urllib.request.urlretrieve(url, str(tmp_path))
-                tmp_path.replace(path)
-                print(f"[YOHO] Downloaded pretrained model to {path} ({path.stat().st_size / 1024 / 1024:.2f} MB).")
-                return path
-            except Exception as exc:
-                tmp_path.unlink(missing_ok=True)
-                last_exc = exc
-                print(f"[YOHO] Mirror failed ({exc}); trying next source...")
-        raise RuntimeError(
-            f"Failed to download pretrained YOHO ONNX from all mirrors: {last_exc}\n"
-            f"Please download the model manually from GitHub Releases or Hugging Face and place it at {path}."
-        ) from last_exc
+    if path.suffix.lower() == ".onnx" and path.name in ("yoho_biomech.onnx", "yoho_v0_4.onnx", "yoho_v0_3.onnx"):
+        return _download_first_available(path, download_urls)
     raise FileNotFoundError(f"Checkpoint not found: {path}")
 
 
-class _MediaPipeHandDetector:
-    """Multi-hand (up to 2 hands) wrapper for MediaPipe Tasks HandLandmarker (>=0.10.20 / 1.x) & legacy solutions."""
+def _to_nchw_imagenet(img_rgb: np.ndarray) -> np.ndarray:
+    arr = img_rgb.astype(np.float32) / 255.0
+    chw = np.transpose(arr, (2, 0, 1))
+    normed = (chw - IMAGENET_MEAN) / IMAGENET_STD
+    return np.expand_dims(normed, axis=0).astype(np.float32)
 
-    def __init__(self, task_model_path: Optional[Path] = None, max_hands: int = 2) -> None:
-        self.mode: Optional[str] = None
-        self.detector = None
-        self.mp = None
-        self.max_hands = max_hands
 
-        try:
-            import mediapipe as mp  # type: ignore
+def _strain_to_rgb(strain: float) -> Tuple[int, int, int]:
+    s = float(np.clip(strain, 0.0, 1.0))
+    if s < 0.5:
+        t = s / 0.5
+        return (
+            int(34 + t * (234 - 34)),
+            int(197 + t * (179 - 197)),
+            int(94 + t * (8 - 94)),
+        )
+    t = (s - 0.5) / 0.5
+    return (
+        int(234 + t * (220 - 234)),
+        int(179 + t * (38 - 179)),
+        int(8 + t * (38 - 8)),
+    )
 
-            self.mp = mp
-            if hasattr(mp, "tasks"):
-                from mediapipe.tasks import python as mp_python  # type: ignore
-                from mediapipe.tasks.python import vision as mp_vision  # type: ignore
 
-                if task_model_path is None:
-                    task_model_path = Path(__file__).resolve().parents[1] / "models" / "hand_landmarker.task"
-                _download_first_available(task_model_path, HAND_LANDMARKER_URLS)
+class _YOHOPureOnnxDetector:
+    """Pure-ONNX Stage-1 `hand` + `device` detector (`yoho_det.onnx`) with tight-border rescue pass."""
 
-                options = mp_vision.HandLandmarkerOptions(
-                    base_options=mp_python.BaseOptions(model_asset_path=str(task_model_path)),
-                    num_hands=max_hands,
-                    min_hand_detection_confidence=0.18,
-                    min_hand_presence_confidence=0.18,
-                )
-                self.detector = mp_vision.HandLandmarker.create_from_options(options)
-                self.mode = "tasks"
+    def __init__(
+        self,
+        det_onnx_path: Optional[str | Path] = None,
+        hand_thresh: float = 0.34,
+        device_thresh: float = 0.30,
+    ) -> None:
+        self.hand_thresh = hand_thresh
+        self.device_thresh = device_thresh
+        self.session = None
+        self.det_size = DET_IMG_SIZE
+
+        if det_onnx_path is None:
+            det_onnx_path = Path(__file__).resolve().parents[1] / DEFAULT_DET_ONNX_REL
+        det_path = Path(det_onnx_path)
+        if not det_path.exists():
+            try:
+                _download_first_available(det_path, DET_RELEASE_URLS)
+            except Exception as exc:
+                print(f"[Warn] Stage-1 detector {det_path} unavailable ({exc}); will use single-stage fallback.")
                 return
 
-            if hasattr(mp, "solutions") and hasattr(mp.solutions, "hands"):
-                self.detector = mp.solutions.hands.Hands(
-                    static_image_mode=True,
-                    max_num_hands=max_hands,
-                    min_detection_confidence=0.30,
-                )
-                self.mode = "solutions"
-        except Exception as exc:
-            print(f"[Warn] MediaPipe hand detector unavailable ({exc}); falling back to ONNX-only.")
-
-    @property
-    def available(self) -> bool:
-        return self.detector is not None
-
-    def _run_once(self, img_rgb: np.ndarray) -> List[Dict[str, Any]]:
-        """Run MediaPipe hand detector once on an RGB array."""
-        h, w = img_rgb.shape[:2]
-        hands: List[Dict[str, Any]] = []
-
-        if self.mode == "tasks":
-            mp_img = self.mp.Image(image_format=self.mp.ImageFormat.SRGB, data=np.ascontiguousarray(img_rgb))
-            res = self.detector.detect(mp_img)
-            if not res.hand_landmarks:
-                return []
-            for idx, lms in enumerate(res.hand_landmarks):
-                uv = np.array([[lm.x * w, lm.y * h] for lm in lms], dtype=np.float32)
-                world_xyz = (
-                    np.array([[p.x, p.y, p.z] for p in res.hand_world_landmarks[idx]], dtype=np.float32)
-                    if (res.hand_world_landmarks and idx < len(res.hand_world_landmarks))
-                    else None
-                )
-                hand_label, conf = "right", 0.5
-                if res.handedness and idx < len(res.handedness) and res.handedness[idx]:
-                    cat = res.handedness[idx][0]
-                    hand_label = "left" if str(cat.category_name).lower() == "left" else "right"
-                    conf = float(cat.score)
-                hands.append({"uv": uv, "world_xyz": world_xyz, "anatomical_hand": hand_label, "conf": conf})
-        else:
-            res = self.detector.process(img_rgb)
-            if not res.multi_hand_landmarks:
-                return []
-            for idx, lm_set in enumerate(res.multi_hand_landmarks):
-                uv = np.array([[lm.x * w, lm.y * h] for lm in lm_set.landmark], dtype=np.float32)
-                world_xyz = (
-                    np.array([[p.x, p.y, p.z] for p in res.multi_hand_world_landmarks[idx].landmark], dtype=np.float32)
-                    if (res.multi_hand_world_landmarks and idx < len(res.multi_hand_world_landmarks))
-                    else None
-                )
-                hand_label, conf = "right", 0.5
-                if res.multi_handedness and idx < len(res.multi_handedness):
-                    cls = res.multi_handedness[idx].classification[0]
-                    hand_label = "left" if cls.label == "Right" else "right"
-                    conf = float(cls.score)
-                hands.append({"uv": uv, "world_xyz": world_xyz, "anatomical_hand": hand_label, "conf": conf})
-        return hands
-
-    def detect_all(self, img_rgb: np.ndarray) -> List[Dict[str, Any]]:
-        """Detect up to 2 hands using orig -> 30% BORDER_REPLICATE pad (rescues tight close-ups)."""
-        if not self.available:
-            return []
-        h, w = img_rgb.shape[:2]
-        raw = self._run_once(img_rgb)
-        if not raw:
-            pad = int(round(max(h, w) * 0.30))
-            padded = cv2.copyMakeBorder(img_rgb, pad, pad, pad, pad, borderType=cv2.BORDER_REPLICATE)
-            raw_pad = self._run_once(padded)
-            for item in raw_pad:
-                item["uv"][:, 0] -= pad
-                item["uv"][:, 1] -= pad
-            raw = raw_pad
-
-        hands: List[Dict[str, Any]] = []
-        for item in raw:
-            uv = item["uv"]
-            xs, ys = uv[:, 0], uv[:, 1]
-            span = max(float(xs.max() - xs.min()), float(ys.max() - ys.min()), 1.0)
-            cx = 0.5 * float(xs.min() + xs.max())
-            cy = 0.5 * float(ys.min() + ys.max())
-            hands.append({
-                **item,
-                "span": span,
-                "rel_span": span / max(float(h), float(w)),
-                "center_px": (cx, cy),
-                "center_norm": (cx / max(w, 1), cy / max(h, 1)),
-            })
-
-        # Deduplicate overlapping false double-detections of the exact same palm
-        if len(hands) == 2:
-            c0, c1 = hands[0]["center_px"], hands[1]["center_px"]
-            dist = float(np.hypot(c0[0] - c1[0], c0[1] - c1[1]))
-            min_span = min(hands[0]["span"], hands[1]["span"])
-            if dist < 0.35 * min_span:
-                hands = [max(hands, key=lambda d: d["conf"])]
-
-        hands.sort(key=lambda d: d["center_px"][0])
-        if len(hands) == 2 and hands[0]["anatomical_hand"] == hands[1]["anatomical_hand"]:
-            hands[0]["anatomical_hand"] = "left"
-            hands[1]["anatomical_hand"] = "right"
-        return hands
-
-    def detect(self, img_rgb: np.ndarray) -> Optional[Dict[str, Any]]:
-        hands = self.detect_all(img_rgb)
-        return hands[0] if hands else None
-
-
-class _MediaPipeDeviceDetector:
-    """Open-world handheld device detector (EfficientDet-Lite0 int8, 4.6 MB, Apache 2.0)."""
-
-    def __init__(self, model_path: Optional[Path] = None, score_threshold: float = 0.28) -> None:
-        self.detector = None
-        self.mp = None
         try:
-            import mediapipe as mp  # type: ignore
+            import onnxruntime as ort  # type: ignore
 
-            self.mp = mp
-            if hasattr(mp, "tasks"):
-                from mediapipe.tasks import python as mp_python  # type: ignore
-                from mediapipe.tasks.python import vision as mp_vision  # type: ignore
-
-                if model_path is None:
-                    model_path = Path(__file__).resolve().parents[1] / "models" / "efficientdet_lite0.tflite"
-                _download_first_available(model_path, DEVICE_DETECTOR_URLS)
-                options = mp_vision.ObjectDetectorOptions(
-                    base_options=mp_python.BaseOptions(model_asset_path=str(model_path)),
-                    score_threshold=score_threshold,
-                    max_results=5,
-                    category_allowlist=["cell phone", "remote"],
-                )
-                self.detector = mp_vision.ObjectDetector.create_from_options(options)
+            self.session = ort.InferenceSession(str(det_path), providers=["CPUExecutionProvider"])
+            in_shape = self.session.get_inputs()[0].shape
+            if len(in_shape) == 4 and isinstance(in_shape[2], int):
+                self.det_size = int(in_shape[2])
         except Exception as exc:
-            print(f"[Warn] MediaPipe device detector unavailable ({exc}); CoM will use visual ONNX only.")
+            print(f"[Warn] Failed to initialize Stage-1 ONNX detector ({exc}).")
 
     @property
     def available(self) -> bool:
-        return self.detector is not None
+        return self.session is not None
 
-    def detect_devices(self, img_rgb: np.ndarray) -> List[Dict[str, Any]]:
+    def _run_pass(self, img_rgb: np.ndarray) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+        assert self.session is not None
+        lb_rgb, meta = letterbox_for_detector(img_rgb, det_size=self.det_size)
+        in_name = self.session.get_inputs()[0].name
+        raw = self.session.run(None, {in_name: _to_nchw_imagenet(lb_rgb)})[0]
+        return decode_detector_outputs(
+            raw,
+            meta,
+            hand_thresh=self.hand_thresh,
+            device_thresh=self.device_thresh,
+            nms_iou=0.45,
+            max_hands=2,
+            max_devices=3,
+        )
+
+    def detect(self, img_rgb: np.ndarray) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+        """Detect up to 2 hands + up to 3 devices (orig -> 35% replicate-padded close-up rescue)."""
         if not self.available:
-            return []
+            return [], []
         h, w = img_rgb.shape[:2]
-        mp_img = self.mp.Image(image_format=self.mp.ImageFormat.SRGB, data=np.ascontiguousarray(img_rgb))
-        res = self.detector.detect(mp_img)
-        if not res.detections:
-            return []
-        out: List[Dict[str, Any]] = []
-        for det in res.detections:
-            bb = det.bounding_box
-            x1 = max(0, int(bb.origin_x))
-            y1 = max(0, int(bb.origin_y))
-            x2 = min(w, int(bb.origin_x + bb.width))
-            y2 = min(h, int(bb.origin_y + bb.height))
-            if x2 - x1 < 18 or y2 - y1 < 18:
-                continue
-            cat = det.categories[0]
-            out.append({
-                "box": (x1, y1, x2, y2),
-                "score": float(cat.score),
-                "label": str(cat.category_name),
-            })
-        out.sort(key=lambda d: d["score"], reverse=True)
-        return out
+        hands, devices = self._run_pass(img_rgb)
+
+        if not hands:
+            pad = int(round(max(h, w) * 0.35))
+            padded = cv2.copyMakeBorder(img_rgb, pad, pad, pad, pad, borderType=cv2.BORDER_REPLICATE)
+            p_hands, p_devs = self._run_pass(padded)
+            for item_list in (p_hands, p_devs):
+                for d in item_list:
+                    x1 = float(np.clip(d["bbox"][0] - pad, 0.0, w))
+                    y1 = float(np.clip(d["bbox"][1] - pad, 0.0, h))
+                    x2 = float(np.clip(d["bbox"][2] - pad, 0.0, w))
+                    y2 = float(np.clip(d["bbox"][3] - pad, 0.0, h))
+                    d["bbox"] = (x1, y1, x2, y2)
+                    d["center"] = (0.5 * (x1 + x2), 0.5 * (y1 + y2))
+                    d["size"] = (x2 - x1, y2 - y1)
+            p_hands = [d for d in p_hands if d["size"][0] >= 16.0 and d["size"][1] >= 16.0]
+            if p_hands:
+                hands = p_hands
+            if not devices and p_devs:
+                devices = [d for d in p_devs if d["size"][0] >= 18.0 and d["size"][1] >= 18.0]
+
+        # Deduplicate overlapping double boxes on the exact same palm
+        if len(hands) == 2:
+            c0, c1 = hands[0]["center"], hands[1]["center"]
+            s0 = max(hands[0]["size"])
+            s1 = max(hands[1]["size"])
+            if math.hypot(c0[0] - c1[0], c0[1] - c1[1]) < 0.34 * min(s0, s1):
+                hands = [max(hands, key=lambda d: d["score"])]
+
+        hands.sort(key=lambda d: d["center"][0])
+        return hands, devices
 
 
-def _match_device_and_physical_com(
+def _match_device_mechanics(
     uv: np.ndarray,
     hand_span: float,
     devices: List[Dict[str, Any]],
+    mass_g: float = DEFAULT_DEVICE_MASS_G,
+    com_shift_ratio: float = 0.0,
+    bilateral_support: float = 0.0,
 ) -> Optional[Dict[str, Any]]:
-    """Compute physical 0-10 CoM torque balance from the nearest overlapping detected device box."""
+    """Match a verified hand to the held device box and compute Newtonian CoM torque & DeviceMechanicsSpec."""
     if not devices:
         return None
     palm_pts = uv[[0, 5, 9, 13, 17]]
@@ -336,20 +250,19 @@ def _match_device_and_physical_com(
     best_dev: Optional[Dict[str, Any]] = None
     best_dist = float("inf")
     for dev in devices:
-        x1, y1, x2, y2 = dev["box"]
+        x1, y1, x2, y2 = dev["bbox"]
         dw, dh = max(1.0, float(x2 - x1)), max(1.0, float(y2 - y1))
-        # Distance from palm center to box (0 when inside box)
         dx_out = max(x1 - gx, 0.0, gx - x2)
         dy_out = max(y1 - gy, 0.0, gy - y2)
         d_box = float(np.hypot(dx_out, dy_out))
-        if d_box <= 0.48 * max(dw, dh) and d_box < best_dist:
+        if d_box <= 0.50 * max(dw, dh) and d_box < best_dist:
             best_dist = d_box
             best_dev = dev
 
     if best_dev is None:
         return None
 
-    x1, y1, x2, y2 = best_dev["box"]
+    x1, y1, x2, y2 = best_dev["bbox"]
     dw, dh = max(1.0, float(x2 - x1)), max(1.0, float(y2 - y1))
     pcx, pcy = 0.5 * (x1 + x2), 0.5 * (y1 + y2)
 
@@ -357,178 +270,107 @@ def _match_device_and_physical_com(
         lat_oh = abs(pcx - gx) / dw
         vert_oh = (gy - pcy) / dh
         if lat_oh >= abs(vert_oh) * 0.72:
-            # Side-cantilever landscape hold (e.g. holding right edge of horizontal phone)
-            phys_com = compute_com_balance_score(lat_oh, width_ratio=1.0, is_landscape=True)
+            is_landscape = True
             overhang = lat_oh
+            width_r = float(np.clip((dh / max(hand_span, 1.0)) * 0.80, 0.62, 1.35))
+            aspect = float(np.clip(dw / dh, 1.25, 2.50))
         else:
-            # Bottom-tray landscape hold
+            is_landscape = False
+            overhang = vert_oh * 0.85
             width_r = float(np.clip(max(1.08, (dw / max(hand_span, 1.0)) * 0.65), 0.85, 1.55))
-            phys_com = compute_com_balance_score(vert_oh * 0.85, width_ratio=width_r, is_landscape=False)
-            overhang = vert_oh
+            aspect = float(np.clip(dw / dh, 1.25, 2.50))
     else:
-        vert_oh = (gy - pcy) / dh
-        width_r = float(np.clip((dw / max(hand_span, 1.0)) * 0.78, 0.70, 1.35))
-        phys_com = compute_com_balance_score(vert_oh, width_ratio=width_r, is_landscape=False)
-        overhang = vert_oh
+        is_landscape = False
+        overhang = (gy - pcy) / dh
+        width_r = float(np.clip((dw / max(hand_span, 1.0)) * 0.78, 0.68, 1.38))
+        aspect = float(np.clip(dh / dw, 1.25, 2.50))
+
+    spec = DeviceMechanicsSpec(
+        mass_g=mass_g,
+        overhang_ratio=float(overhang),
+        com_shift_ratio=com_shift_ratio,
+        width_ratio=width_r,
+        aspect_ratio=aspect,
+        is_landscape=is_landscape,
+        bilateral_support=bilateral_support,
+    )
+    mech = solve_device_com_mechanics(
+        overhang_ratio=spec.overhang_ratio or 0.0,
+        width_ratio=spec.width_ratio,
+        is_landscape=spec.is_landscape,
+        mass_g=spec.mass_g,
+        com_shift_ratio=spec.com_shift_ratio,
+        aspect_ratio=spec.aspect_ratio,
+        bilateral_support=spec.bilateral_support,
+    )
+    # Apply hardware com_shift_ratio visually to displayed CoM crosshair along major device axis
+    shift_px_x = (com_shift_ratio * dw) if is_landscape else 0.0
+    shift_px_y = 0.0 if is_landscape else (-com_shift_ratio * dh)
 
     return {
         "device": best_dev,
-        "phys_com": float(phys_com),
-        "device_center": (pcx, pcy),
+        "spec": spec,
+        "mechanics": mech,
+        "phys_com": float(mech["com_balance"]),
+        "device_center": (pcx + shift_px_x, pcy + shift_px_y),
         "palm_center": (gx, gy),
         "overhang": float(overhang),
+        "is_landscape": is_landscape,
     }
 
 
-def _strain_to_rgb(strain: float) -> Tuple[int, int, int]:
-    """Map joint strain in [0, 1] to green -> yellow -> red RGB color."""
-    s = float(np.clip(strain, 0.0, 1.0))
-    if s < 0.5:
-        t = s / 0.5
-        r = int(34 + t * (234 - 34))
-        g = int(197 + t * (179 - 197))
-        b = int(94 + t * (8 - 94))
-    else:
-        t = (s - 0.5) / 0.5
-        r = int(234 + t * (220 - 234))
-        g = int(179 + t * (38 - 179))
-        b = int(8 + t * (38 - 8))
-    return (r, g, b)
-
-
-def _pad_to_square_rgb(img_rgb: np.ndarray) -> Tuple[np.ndarray, int, int, int]:
-    """Pad an HxW RGB image to a centered square (side x side) without aspect distortion."""
-    h, w = img_rgb.shape[:2]
-    side = max(h, w)
-    if h == w:
-        return img_rgb, 0, 0, side
-    pad_top = (side - h) // 2
-    pad_bottom = side - h - pad_top
-    pad_left = (side - w) // 2
-    pad_right = side - w - pad_left
-    sq = cv2.copyMakeBorder(
-        img_rgb, pad_top, pad_bottom, pad_left, pad_right, borderType=cv2.BORDER_REPLICATE
-    )
-    return sq, pad_left, pad_top, side
-
-
-def _preprocess_crop_numpy(crop_rgb: np.ndarray, img_size: int) -> Tuple[np.ndarray, int, int, int]:
-    """Aspect-preserving square letterbox + ImageNet normalization -> (1, 3, img_size, img_size)."""
-    sq, pad_l, pad_t, side = _pad_to_square_rgb(crop_rgb)
-    resized = cv2.resize(sq, (img_size, img_size), interpolation=cv2.INTER_LINEAR)
-    arr = resized.astype(np.float32) / 255.0
-    chw = np.transpose(arr, (2, 0, 1))
-    normed = (chw - IMAGENET_MEAN) / IMAGENET_STD
-    return np.expand_dims(normed, axis=0).astype(np.float32), pad_l, pad_t, side
-
-
-def _compute_hand_crop_box(
-    hand: Dict[str, Any],
-    img_w: int,
-    img_h: int,
-    other_hand: Optional[Dict[str, Any]] = None,
-    expand_factor: float = 2.7,
-) -> Tuple[int, int, int, int]:
-    """Compute a device-preserving square ROI box around a detected hand.
-
-    When a second hand is present (dual-hand mode), gently isolates each hand's side of the device
-    so neither crop swallows the opposite palm.
-    """
-    cx, cy = hand["center_px"]
-    span = hand["span"]
-    uv = hand["uv"]
-
-    # Shift slightly along wrist -> middle-MCP direction to keep phone body & overhang inside ROI
-    dir_vec = uv[9] - uv[0]
-    dir_norm = float(np.linalg.norm(dir_vec)) + 1e-6
-    shift_px = (dir_vec / dir_norm) * (0.22 * span)
-    cx_s = cx + float(shift_px[0])
-    cy_s = cy + float(shift_px[1])
-
-    if other_hand is not None:
-        side = max(span * 2.35, min(img_w, img_h) * 0.34)
-        ox, _ = other_hand["center_px"]
-        mid_x = 0.5 * (cx + ox)
-        half = side * 0.5
-        if cx < ox:
-            x1 = int(max(0, round(cx_s - half)))
-            x2 = int(min(img_w, max(round(cx + 0.68 * span), round(mid_x + 0.12 * span))))
-            x2 = min(img_w, max(x2, x1 + int(span * 1.4)))
-        else:
-            x2 = int(min(img_w, round(cx_s + half)))
-            x1 = int(max(0, min(round(cx - 0.68 * span), round(mid_x - 0.12 * span))))
-            x1 = max(0, min(x1, x2 - int(span * 1.4)))
-        y1 = int(max(0, round(cy_s - half)))
-        y2 = int(min(img_h, round(cy_s + half)))
-    else:
-        side = max(span * expand_factor, min(img_w, img_h) * 0.44)
-        half = side * 0.5
-        x1 = int(max(0, round(cx_s - half)))
-        y1 = int(max(0, round(cy_s - half)))
-        x2 = int(min(img_w, round(cx_s + half)))
-        y2 = int(min(img_h, round(cy_s + half)))
-
-    if x2 - x1 < 24 or y2 - y1 < 24:
-        return (0, 0, img_w, img_h)
-    return (x1, y1, x2, y2)
-
-
 class GraspErgonomicsPredictor:
-    """Dual-backend (.onnx zero-PyTorch CPU or .pt) + Multi-Hand (0/1/2) Router & Presence Gate."""
+    """YOHO v1.0 Pure-ONNX 2-Stage Predictor (`yoho_det.onnx` + `yoho_biomech.onnx` + MyoHand 39-Muscle Solver)."""
 
     def __init__(
         self,
-        checkpoint_path: str | Path,
+        checkpoint_path: str | Path = DEFAULT_BIOMECH_ONNX_REL,
+        det_checkpoint_path: Optional[str | Path] = None,
         calibrator_path: Optional[str | Path] = None,
         device: Optional[str] = None,
         presence_threshold: float = 0.48,
     ) -> None:
         self.checkpoint_path = Path(checkpoint_path)
         self.backend = "onnx" if self.checkpoint_path.suffix.lower() == ".onnx" else "torch"
-        self.img_size = 224
+        self.img_size = 256
         self.ort_session = None
         self.model = None
         self.device = None
         self.num_scores = 6
+        self.is_v1_biomech = False
         self.has_presence_head = False
         self.presence_threshold = presence_threshold
 
         if self.backend == "onnx":
             import onnxruntime as ort  # type: ignore
 
-            self.ort_session = ort.InferenceSession(
-                str(self.checkpoint_path),
-                providers=["CPUExecutionProvider"],
-            )
+            self.ort_session = ort.InferenceSession(str(self.checkpoint_path), providers=["CPUExecutionProvider"])
             in_shape = self.ort_session.get_inputs()[0].shape
             if len(in_shape) == 4 and isinstance(in_shape[2], int):
                 self.img_size = int(in_shape[2])
             outs = self.ort_session.get_outputs()
-            if len(outs) >= 1 and len(outs[0].shape) == 2 and isinstance(outs[0].shape[1], int):
-                self.num_scores = int(outs[0].shape[1])
+            out_names = [o.name for o in outs]
+            self.is_v1_biomech = "muscle_mvc" in out_names and "joints_3d" in out_names
             self.has_presence_head = len(outs) >= 4
         else:
             import torch
-            from .model import DEFAULT_BACKBONE, GraspErgonomicsNet
+            from .model import DEFAULT_BACKBONE, POSE_IMG_SIZE, GraspErgonomicsNet
 
-            self.device = torch.device(
-                device if device else ("cuda" if torch.cuda.is_available() else "cpu")
-            )
+            self.device = torch.device(device if device else ("cuda" if torch.cuda.is_available() else "cpu"))
             ckpt = torch.load(self.checkpoint_path, map_location=self.device, weights_only=False)
-            backbone_name = ckpt.get("backbone_name", DEFAULT_BACKBONE)
-            head_dim = int(ckpt.get("head_dim", 128))
+            self.img_size = int(ckpt.get("img_size", POSE_IMG_SIZE))
             self.num_scores = int(ckpt.get("num_scores", 6))
-            self.img_size = int(ckpt.get("img_size", 224))
-
             self.model = GraspErgonomicsNet(
-                backbone_name=backbone_name,
+                backbone_name=ckpt.get("backbone_name", DEFAULT_BACKBONE),
                 pretrained=False,
-                head_dim=head_dim,
+                head_dim=int(ckpt.get("head_dim", 128)),
                 num_scores=self.num_scores,
+                spatial_size=int(ckpt.get("spatial_size", 64)),
+                simcc_bins=int(ckpt.get("simcc_bins", 512)),
             )
             self.model.load_state_dict(ckpt["model_state_dict"])
-            self.model.to(self.device)
-            self.model.eval()
+            self.model.to(self.device).eval()
+            self.is_v1_biomech = True
             self.has_presence_head = True
 
         self.calibrator: Optional[Dict[str, Any]] = None
@@ -536,121 +378,197 @@ class GraspErgonomicsPredictor:
             with open(calibrator_path, "r", encoding="utf-8") as f:
                 self.calibrator = json.load(f)
 
-        self.mp_hands = _MediaPipeHandDetector(max_hands=2)
-        self.device_detector = _MediaPipeDeviceDetector(score_threshold=0.28)
+        if det_checkpoint_path is None:
+            cand_sibling = self.checkpoint_path.parent / "yoho_det.onnx"
+            det_checkpoint_path = cand_sibling if cand_sibling.exists() else (Path(__file__).resolve().parents[1] / DEFAULT_DET_ONNX_REL)
+        self.detector = _YOHOPureOnnxDetector(det_onnx_path=det_checkpoint_path)
 
-    def _forward_numpy(
-        self, input_nchw: np.ndarray
-    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, float]:
+    def _forward_crop(
+        self, crop_rgb: np.ndarray
+    ) -> Dict[str, Any]:
+        input_nchw = _to_nchw_imagenet(crop_rgb)
         if self.backend == "onnx":
             assert self.ort_session is not None
             in_name = self.ort_session.get_inputs()[0].name
             outs = self.ort_session.run(None, {in_name: input_nchw})
-            scores, joint_strain, joints_2d = outs[0][0], outs[1][0], outs[2][0]
-            presence = float(outs[3][0].reshape(-1)[0]) if len(outs) >= 4 else 1.0
-            return scores, joint_strain, joints_2d, presence
+            if self.is_v1_biomech:
+                scores, mvc, strain, j2d, j3d, meta = [o[0] for o in outs[:6]]
+                return {
+                    "scores": scores.astype(np.float32),
+                    "muscle_mvc": mvc.astype(np.float32),
+                    "joint_strain": strain.astype(np.float32),
+                    "joints_2d": j2d.astype(np.float32),
+                    "joints_3d": j3d.astype(np.float32),
+                    "hand_presence": float(meta[0]),
+                    "is_right_prob": float(meta[1]),
+                }
+            # Legacy v0.4 / v0.3 fallback
+            scores, strain, j2d = outs[0][0], outs[1][0], outs[2][0]
+            pres = float(outs[3][0].reshape(-1)[0]) if len(outs) >= 4 else 1.0
+            return {
+                "scores": scores.astype(np.float32),
+                "muscle_mvc": np.zeros(6, dtype=np.float32),
+                "joint_strain": strain.astype(np.float32),
+                "joints_2d": j2d.astype(np.float32),
+                "joints_3d": None,
+                "hand_presence": pres,
+                "is_right_prob": 0.5,
+            }
 
         import torch
 
         assert self.model is not None and self.device is not None
         with torch.no_grad():
-            tensor = torch.from_numpy(input_nchw).to(self.device)
-            out = self.model(tensor)
-            presence = float(out["hand_presence"][0].reshape(-1)[0].item()) if "hand_presence" in out else 1.0
-            return (
-                out["scores"][0].float().cpu().numpy(),
-                out["joint_strain"][0].float().cpu().numpy(),
-                out["joints_2d"][0].float().cpu().numpy(),
-                presence,
-            )
+            out = self.model(torch.from_numpy(input_nchw).to(self.device))
+            meta = out["hand_meta"][0].float().cpu().numpy()
+            return {
+                "scores": out["scores"][0].float().cpu().numpy(),
+                "muscle_mvc": out["muscle_mvc"][0].float().cpu().numpy(),
+                "joint_strain": out["joint_strain"][0].float().cpu().numpy(),
+                "joints_2d": out["joints_2d"][0].float().cpu().numpy(),
+                "joints_3d": out["joints_3d"][0].float().cpu().numpy(),
+                "hand_presence": float(meta[0]),
+                "is_right_prob": float(meta[1]),
+            }
 
-    def _evaluate_single_roi(
+    def _evaluate_hand_candidate(
         self,
         img_rgb: np.ndarray,
-        box: Tuple[int, int, int, int],
-        mp_hand: Optional[Dict[str, Any]],
-        force_flip: bool,
+        hand_bbox: Tuple[float, float, float, float],
+        det_score: float,
+        devices: List[Dict[str, Any]],
+        device_mass_g: float,
+        com_shift_ratio: float,
+        bilateral_support: float,
         mode: str,
         visual_weight: float,
+        forced_hand_label: Optional[str] = None,
     ) -> Dict[str, Any]:
-        x1, y1, x2, y2 = box
-        crop = img_rgb[y1:y2, x1:x2]
-        was_flipped = bool(force_flip)
-        anatomical_hand = mp_hand["anatomical_hand"] if mp_hand is not None else "right"
-        if was_flipped:
-            crop = np.ascontiguousarray(crop[:, ::-1, :])
-            anatomical_hand = "left" if anatomical_hand == "right" else "right"
+        crop_rgb, crop_meta = extract_hand_context_crop(
+            img_rgb, hand_bbox, out_size=self.img_size, expand=INFERENCE_CROP_EXPAND
+        )
+        pred = self._forward_crop(crop_rgb)
+        uv_orig = map_crop_uv_to_image(pred["joints_2d"], crop_meta)
 
-        input_nchw, pad_l, pad_t, sq_side = _preprocess_crop_numpy(crop, self.img_size)
-        scores_vis, strain_vis, joints_2d_crop, presence = self._forward_numpy(input_nchw)
-
-        uv_vis = np.zeros_like(joints_2d_crop)
-        if was_flipped:
-            cw = max(1, x2 - x1)
-            crop_x = joints_2d_crop[:, 0] * sq_side - pad_l
-            uv_vis[:, 0] = x1 + (cw - crop_x)
-        else:
-            uv_vis[:, 0] = x1 + joints_2d_crop[:, 0] * sq_side - pad_l
-        uv_vis[:, 1] = y1 + joints_2d_crop[:, 1] * sq_side - pad_t
-
+        scores_vis = pred["scores"]
         if len(scores_vis) == 5:
             scores_vis = np.append(scores_vis, np.float32(8.5))
+        mvc_vis = pred["muscle_mvc"]
+        strain_vis = pred["joint_strain"]
+        j3d = pred["joints_3d"]
+        presence = pred["hand_presence"]
+        anatomical_hand = forced_hand_label or ("right" if pred["is_right_prob"] >= 0.5 else "left")
 
-        # Optional MediaPipe 3D sanity-gated branch
-        scores_geo: Optional[np.ndarray] = None
-        strain_geo: Optional[np.ndarray] = None
-        mp_sanity_note = ""
-        if mp_hand is not None and mp_hand.get("world_xyz") is not None:
-            is_sane, reason = check_hand_skeleton_sanity(mp_hand["world_xyz"], handedness=anatomical_hand)
+        xs, ys = uv_orig[:, 0], uv_orig[:, 1]
+        hand_span = max(float(xs.max() - xs.min()), float(ys.max() - ys.min()), 24.0)
+
+        # Match detected device box -> exact Newtonian torque & DeviceMechanicsSpec
+        dev_match = _match_device_mechanics(
+            uv_orig,
+            hand_span=hand_span,
+            devices=devices,
+            mass_g=device_mass_g,
+            com_shift_ratio=com_shift_ratio,
+            bilateral_support=bilateral_support,
+        )
+
+        # True 23-DoF x 39-Muscle MyoHand Static Equilibrium Solver on predicted 3D skeleton!
+        ev_myohand = None
+        sanity_note = ""
+        if j3d is not None:
+            is_sane, reason = check_hand_skeleton_sanity(j3d, handedness=anatomical_hand)
             if is_sane:
-                vis_com = float(scores_vis[5]) if self.num_scores >= 6 else None
-                ev_geo = evaluate_hand_ergonomics(
-                    mp_hand["world_xyz"],
-                    handedness=anatomical_hand,
-                    com_balance=vis_com,
-                )
-                scores_geo = ev_geo.as_score_vector()
-                strain_geo = ev_geo.joint_strain
+                if dev_match is not None:
+                    ev_myohand = evaluate_hand_ergonomics(
+                        j3d, handedness=anatomical_hand, device_spec=dev_match["spec"]
+                    )
+                else:
+                    ev_myohand = evaluate_hand_ergonomics(
+                        j3d,
+                        handedness=anatomical_hand,
+                        com_balance=float(scores_vis[5]),
+                        device_spec=DeviceMechanicsSpec(
+                            mass_g=device_mass_g,
+                            overhang_ratio=None,
+                            com_shift_ratio=com_shift_ratio,
+                            bilateral_support=bilateral_support,
+                        ),
+                    )
             else:
-                mp_sanity_note = f" (rejected distorted MediaPipe 3D: {reason})"
+                sanity_note = f" (3D sanity check: {reason})"
 
-        used_mode = "visual_only (YOHO ONNX)"
         disagreement = 0.0
-        if mode == "geo_only" and scores_geo is not None and strain_geo is not None:
-            scores_final = scores_geo.copy()
-            strain_final = strain_geo.copy()
-            uv_draw = mp_hand["uv"] if mp_hand is not None else uv_vis
-            used_mode = "geo_only"
-        elif mode == "ensemble" and scores_geo is not None and strain_geo is not None:
-            mp_conf = float(mp_hand.get("conf", 0.8)) if mp_hand is not None else 0.8
-            conf_factor = float(np.clip((mp_conf - 0.5) / 0.5, 0.2, 1.0)) if mp_conf > 0 else 0.8
-            w_geo = (1.0 - float(np.clip(visual_weight, 0.0, 1.0))) * conf_factor
-            w_vis = 1.0 - w_geo
-            scores_final = w_vis * scores_vis + w_geo * scores_geo
-            scores_final[5] = scores_vis[5]
+        if mode == "myohand_only" and ev_myohand is not None:
+            scores_final = ev_myohand.as_score_vector()
+            mvc_final = ev_myohand.muscle_group_mvc.copy()
+            strain_final = ev_myohand.joint_strain.copy()
+            used_mode = "myohand_39muscle_qp"
+        elif mode == "ensemble" and ev_myohand is not None:
+            w_vis = float(np.clip(visual_weight, 0.0, 1.0))
+            w_bio = 1.0 - w_vis
+            scores_bio = ev_myohand.as_score_vector()
+            scores_final = w_vis * scores_vis + w_bio * scores_bio
+            if dev_match is not None:
+                # Ground CoM balance strongly in Newtonian mass*g*lever_arm physics!
+                scores_final[5] = 0.72 * float(dev_match["phys_com"]) + 0.28 * float(scores_vis[5])
+            else:
+                scores_final[5] = float(ev_myohand.com_balance)
             scores_final[0] = combine_overall_comfort(
                 float(scores_final[1]), float(scores_final[2]),
                 float(scores_final[3]), float(scores_final[4]),
                 com_balance=float(scores_final[5]),
             )
-            strain_final = w_vis * strain_vis + w_geo * strain_geo
-            uv_draw = mp_hand["uv"] if mp_hand is not None else uv_vis
-            used_mode = f"ensemble (visual {w_vis:.0%} + skeleton {w_geo:.0%})"
-            disagreement = float(abs(scores_vis[0] - scores_geo[0]))
+            mvc_final = 0.45 * mvc_vis + 0.55 * ev_myohand.muscle_group_mvc
+            strain_final = w_vis * strain_vis + w_bio * ev_myohand.joint_strain
+            disagreement = float(abs(scores_vis[0] - scores_bio[0]))
+            used_mode = f"pure_onnx_myohand (neural {w_vis:.0%} + 39-muscle QP {w_bio:.0%})"
         else:
             scores_final = scores_vis.copy()
+            if dev_match is not None:
+                scores_final[5] = 0.70 * float(dev_match["phys_com"]) + 0.30 * float(scores_vis[5])
+                scores_final[0] = combine_overall_comfort(
+                    float(scores_final[1]), float(scores_final[2]),
+                    float(scores_final[3]), float(scores_final[4]),
+                    com_balance=float(scores_final[5]),
+                )
+            mvc_final = mvc_vis.copy()
             strain_final = strain_vis.copy()
-            uv_draw = mp_hand["uv"] if mp_hand is not None else uv_vis
+            used_mode = "visual_simcc_onnx"
 
-        # Optional lab subjective calibration
+        # Physical mechanics dictionary (N*m torque, mm lever arm, N grip force, peak %MVC)
+        if ev_myohand is not None:
+            mechanics = {
+                "device_mass_g": round(float(device_mass_g), 1),
+                "tipping_torque_nm": round(float(ev_myohand.tipping_torque_nm), 4),
+                "lever_arm_mm": round(float(ev_myohand.lever_arm_mm), 1),
+                "required_grip_force_n": round(float(ev_myohand.required_grip_force_n), 2),
+                "peak_mvc_pct": round(float(max(ev_myohand.peak_mvc_pct, float(np.max(mvc_final)))), 1),
+            }
+        elif dev_match is not None:
+            m = dev_match["mechanics"]
+            mechanics = {
+                "device_mass_g": round(float(device_mass_g), 1),
+                "tipping_torque_nm": float(m["tipping_torque_nm"]),
+                "lever_arm_mm": float(m["lever_arm_mm"]),
+                "required_grip_force_n": float(m["required_grip_force_n"]),
+                "peak_mvc_pct": round(float(max(m["device_peak_mvc_pct"], float(np.max(mvc_final)))), 1),
+            }
+        else:
+            mechanics = {
+                "device_mass_g": round(float(device_mass_g), 1),
+                "tipping_torque_nm": 0.0,
+                "lever_arm_mm": 0.0,
+                "required_grip_force_n": 0.0,
+                "peak_mvc_pct": round(float(np.max(mvc_final)), 1),
+            }
+
         calibrated_overall = float(scores_final[0])
         is_calibrated = False
         if self.calibrator is not None:
             feat_vec = np.concatenate([scores_vis, strain_vis], axis=0)
             coef = np.asarray(self.calibrator["coef"], dtype=np.float64)
             if len(coef) == len(feat_vec):
-                intercept = float(self.calibrator["intercept"])
-                calibrated_overall = float(np.clip(np.dot(feat_vec, coef) + intercept, 0.0, 10.0))
+                calibrated_overall = float(np.clip(np.dot(feat_vec, coef) + float(self.calibrator["intercept"]), 0.0, 10.0))
                 is_calibrated = True
 
         scores_dict = {
@@ -661,24 +579,39 @@ class GraspErgonomicsPredictor:
             "grip_arch": round(float(scores_final[4]), 1),
             "com_balance": round(float(scores_final[5]), 1),
         }
+        mvc_dict = {
+            name: round(float(mvc_final[i]), 1) for i, name in enumerate(MUSCLE_GROUP_NAMES)
+        }
         top3_idx = np.argsort(strain_final)[::-1][:3]
         top3_joints = [(JOINT_NAMES[int(i)], round(float(strain_final[int(i)]), 2)) for i in top3_idx]
 
+        ibx = (
+            int(round(hand_bbox[0])),
+            int(round(hand_bbox[1])),
+            int(round(hand_bbox[2])),
+            int(round(hand_bbox[3])),
+        )
         return {
-            "box": box,
+            "box": ibx,
+            "det_score": round(float(det_score), 3),
             "anatomical_hand": anatomical_hand,
+            "is_right_prob": round(float(pred["is_right_prob"]), 3),
             "scores": scores_dict,
             "scores_raw": scores_vis,
-            "scores_geo": scores_geo,
+            "scores_geo": ev_myohand.as_score_vector() if ev_myohand is not None else None,
+            "muscle_mvc": mvc_dict,
+            "muscle_mvc_raw": mvc_final,
+            "mechanics": mechanics,
             "joint_strain": strain_final,
-            "joints_2d_orig": uv_draw,
-            "hand_presence": round(presence, 3),
+            "joints_2d_orig": uv_orig,
+            "joints_3d": j3d,
+            "hand_presence": round(float(presence), 3),
+            "dev_match": dev_match,
             "used_mode": used_mode,
             "disagreement": round(disagreement, 2),
             "is_calibrated": is_calibrated,
             "top3_strain_joints": top3_joints,
-            "mp_sanity_note": mp_sanity_note,
-            "mp_rel_span": float(mp_hand["rel_span"]) if mp_hand is not None else 0.5,
+            "sanity_note": sanity_note,
         }
 
     def predict(
@@ -687,115 +620,113 @@ class GraspErgonomicsPredictor:
         auto_crop: bool = True,
         force_flip: bool = False,
         mode: str = "ensemble",
-        visual_weight: float = 0.70,
+        visual_weight: float = 0.55,
         dual_hand: bool = True,
+        device_mass_g: float = DEFAULT_DEVICE_MASS_G,
+        com_shift_ratio: float = 0.0,
     ) -> Dict[str, Any]:
-        """Evaluate 0, 1, or 2 hands via the honest 3-stage hybrid pipeline:
-          1) MediaPipe HandLandmarker (orig -> pad30) for pixel-accurate 2D 21/42-joint landmarks
-          2) EfficientDet-Lite0 for open-world device detection (physical CoM + refusal gate)
-          3) YOHO v0.4 ONNX for 0-10 comfort, joint strain, visual CoM & device-gated occlusion rescue
-        """
+        """Evaluate 0, 1, or 2 hands via the 100% MediaPipe-free Pure-ONNX + MyoHand 39-Muscle pipeline."""
         t0 = time.perf_counter()
         img_rgb = np.array(image.convert("RGB"))
         if force_flip:
             img_rgb = np.ascontiguousarray(img_rgb[:, ::-1, :])
         h, w = img_rgb.shape[:2]
 
-        mp_hands_list = self.mp_hands.detect_all(img_rgb) if self.mp_hands.available else []
-        devices = self.device_detector.detect_devices(img_rgb) if self.device_detector.available else []
+        det_hands, det_devices = self.detector.detect(img_rgb) if self.detector.available else ([], [])
+        if not dual_hand and len(det_hands) > 1:
+            det_hands = [max(det_hands, key=lambda d: d["score"])]
 
-        hand_results: List[Dict[str, Any]] = []
+        # Bilateral support factor if 2 well-separated hands are detected
+        bilat = 0.0
+        if len(det_hands) >= 2:
+            dx = abs(det_hands[0]["center"][0] - det_hands[1]["center"][0]) / max(w, 1)
+            dy = abs(det_hands[0]["center"][1] - det_hands[1]["center"][1]) / max(h, 1)
+            sep = math.hypot(dx, dy)
+            bilat = float(np.clip((sep - 0.06) / 0.16, 0.35, 1.0))
+
+        # Double-gated verification of each detected hand via Stage-2 `hand_presence`
+        verified_hands: List[Dict[str, Any]] = []
+        for dh in det_hands:
+            cand = self._evaluate_hand_candidate(
+                img_rgb,
+                hand_bbox=dh["bbox"],
+                det_score=dh["score"],
+                devices=det_devices,
+                device_mass_g=device_mass_g,
+                com_shift_ratio=com_shift_ratio,
+                bilateral_support=bilat,
+                mode=mode,
+                visual_weight=visual_weight,
+            )
+            if cand["hand_presence"] >= self.presence_threshold and (dh["score"] * cand["hand_presence"]) >= 0.20:
+                verified_hands.append(cand)
+
+        # Disambiguate left vs right label if 2 hands predicted identical side
+        if len(verified_hands) == 2 and verified_hands[0]["anatomical_hand"] == verified_hands[1]["anatomical_hand"]:
+            verified_hands[0]["anatomical_hand"] = "left"
+            verified_hands[1]["anatomical_hand"] = "right"
+
         status_notes: List[str] = []
         com_overlay: Optional[Dict[str, Any]] = None
         skeleton_visible = True
 
-        if dual_hand and len(mp_hands_list) >= 2:
-            # DUAL-HAND MODE: isolate Left & Right hands cleanly -> 42-joint X-ray + bilateral CoM
-            h0, h1 = mp_hands_list[0], mp_hands_list[1]
-            for cur, oth in [(h0, h1), (h1, h0)]:
-                box = _compute_hand_crop_box(cur, w, h, other_hand=oth)
-                r_single = self._evaluate_single_roi(img_rgb, box, cur, False, mode, visual_weight)
-                hand_results.append(r_single)
+        if len(verified_hands) == 2:
             status_notes.append(
-                f"Dual-hand grasp ({hand_results[0]['anatomical_hand']} + {hand_results[1]['anatomical_hand']}, 42 joints, MediaPipe 2D + YOHO)"
+                f"Dual-hand grasp ({verified_hands[0]['anatomical_hand']} + {verified_hands[1]['anatomical_hand']}, "
+                f"42 SimCC joints, MyoHand 39-muscle equilibrium, {device_mass_g:.0f}g)"
             )
-            if devices:
-                com_overlay = {"device": devices[0], "draw_lever": False}
-        elif len(mp_hands_list) >= 1:
-            # SINGLE-HAND DETECTED: pixel-accurate MediaPipe 2D + YOHO/ensemble ergonomics + physical CoM
-            mh = mp_hands_list[0]
-            cx_n, cy_n = mh["center_norm"]
-            offset = max(abs(cx_n - 0.5), abs(cy_n - 0.5))
-            rel_span = mh["rel_span"]
-            if auto_crop and (rel_span < 0.34 or offset > 0.22):
-                box = _compute_hand_crop_box(mh, w, h, other_hand=None, expand_factor=2.75)
-                crop_reason = f"Smart wide crop ({mh['anatomical_hand']} hand, span {rel_span:.0%})"
-            else:
-                box = (0, 0, w, h)
-                crop_reason = f"Single-hand ({mh['anatomical_hand']} hand, conf {mh['conf']:.2f})"
-            r_single = self._evaluate_single_roi(img_rgb, box, mh, False, mode, visual_weight)
-
-            # Ground CoM torque balance in exact detected device geometry when available
-            phys = _match_device_and_physical_com(mh["uv"], mh["span"], devices)
-            if phys is not None:
-                vis_com = float(r_single["scores"]["com_balance"])
-                blended_com = round(float(np.clip(0.65 * phys["phys_com"] + 0.35 * vis_com, 0.0, 10.0)), 1)
-                sc = r_single["scores"]
-                sc["com_balance"] = blended_com
-                if not r_single["is_calibrated"]:
-                    sc["overall"] = round(
-                        combine_overall_comfort(
-                            sc["thumb"], sc["finger_posture"], sc["splay_synergy"], sc["grip_arch"],
-                            com_balance=blended_com,
-                        ),
-                        1,
-                    )
-                com_overlay = {**phys, "draw_lever": True}
+            if det_devices:
+                com_overlay = {"device": det_devices[0], "draw_lever": False}
+        elif len(verified_hands) == 1:
+            vh = verified_hands[0]
+            dm = vh["dev_match"]
+            if dm is not None:
+                com_overlay = {**dm, "draw_lever": True}
                 status_notes.append(
-                    f"{crop_reason} | Device CoM grounded ({phys['device']['label']} {phys['device']['score']:.2f})"
-                )
-            else:
-                status_notes.append(f"{crop_reason} | Visual CoM (no phone box detected)")
-            if r_single["mp_sanity_note"]:
-                status_notes.append(r_single["mp_sanity_note"].strip())
-            if rel_span < 0.14:
-                status_notes.append("Hand is small/far — move closer for higher precision")
-            hand_results.append(r_single)
-        elif devices:
-            # 0 HANDS, 1+ DEVICE: device-gated occluded grasp rescue (NEVER draws a guessed skeleton!)
-            dev = devices[0]
-            dx1, dy1, dx2, dy2 = dev["box"]
-            dcx, dcy = 0.5 * (dx1 + dx2), 0.5 * (dy1 + dy2)
-            side = max(float(dx2 - dx1), float(dy2 - dy1)) * 1.65
-            rx1 = max(0, int(round(dcx - side * 0.5)))
-            ry1 = max(0, int(round(dcy - side * 0.5)))
-            rx2 = min(w, int(round(dcx + side * 0.5)))
-            ry2 = min(h, int(round(dcy + side * 0.5)))
-            box = (rx1, ry1, rx2, ry2) if (rx2 - rx1 >= 32 and ry2 - ry1 >= 32) else (0, 0, w, h)
-            r_occ = self._evaluate_single_roi(img_rgb, box, None, False, "visual_only", 1.0)
-            com_overlay = {"device": dev, "draw_lever": False, "occluded": True}
-            if (not self.has_presence_head) or r_occ["hand_presence"] >= 0.78:
-                skeleton_visible = False
-                hand_results.append(r_occ)
-                status_notes.append(
-                    f"Occluded grasp estimate ({dev['label']} detected, hand_presence={r_occ['hand_presence']:.2f}) — "
-                    "2D skeleton hidden because hand landmarks are heavily occluded"
+                    f"Single-hand ({vh['anatomical_hand']}, det={vh['det_score']:.2f}, pres={vh['hand_presence']:.2f}) | "
+                    f"Newtonian CoM torque={vh['mechanics']['tipping_torque_nm']:.3f} N·m ({device_mass_g:.0f}g)"
                 )
             else:
                 status_notes.append(
-                    f"Standalone {dev['label']} detected without a visible supporting hand "
-                    f"(hand_presence={r_occ['hand_presence']:.2f} < 0.78)."
+                    f"Single-hand ({vh['anatomical_hand']}, det={vh['det_score']:.2f}, pres={vh['hand_presence']:.2f}) | "
+                    f"MyoHand 39-muscle solver ({device_mass_g:.0f}g)"
                 )
-        else:
-            # 0 HANDS & 0 DEVICES: ironclad hard refusal (zero hallucination on non-hand scenes!)
+            if vh["sanity_note"]:
+                status_notes.append(vh["sanity_note"].strip())
+        elif det_devices:
+            # 0 verified hands, 1+ device: cleanly refuse standalone devices with no supporting hand
+            dev = det_devices[0]
+            com_overlay = {"device": dev, "draw_lever": False, "occluded": False}
             status_notes.append(
-                "No hand or handheld device detected. Please upload a photo of one or both hands holding a device."
+                f"Standalone handheld device detected without a visible supporting human hand "
+                f"(device={dev['score']:.2f})."
+            )
+        elif not self.detector.available:
+            # Fallback ONLY when yoho_det.onnx is absent (e.g. legacy single-file checkpoint test)
+            full_cand = self._evaluate_hand_candidate(
+                img_rgb,
+                hand_bbox=(0.0, 0.0, float(w), float(h)),
+                det_score=1.0,
+                devices=[],
+                device_mass_g=device_mass_g,
+                com_shift_ratio=com_shift_ratio,
+                bilateral_support=0.0,
+                mode=mode,
+                visual_weight=visual_weight,
+            )
+            if full_cand["hand_presence"] >= 0.65:
+                verified_hands.append(full_cand)
+                status_notes.append("Single-stage fallback (yoho_det.onnx not loaded)")
+            else:
+                status_notes.append("No valid hand grasp detected.")
+        else:
+            status_notes.append(
+                "No hand or handheld device detected. Please upload a photo showing one or both hands holding a device."
             )
 
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
 
-        # Clean Refusal Output (NO hallucinated skeleton!)
-        if not hand_results:
+        if not verified_hands:
             canvas_ref = self.render_device_com(img_rgb, com_overlay) if com_overlay is not None else img_rgb
             return {
                 "valid_grasp": False,
@@ -805,6 +736,14 @@ class GraspErgonomicsPredictor:
                 "scores": {k: 0.0 for k in SUBSCORE_NAMES},
                 "scores_raw": np.zeros(6, dtype=np.float32),
                 "scores_geo": None,
+                "muscle_mvc": {k: 0.0 for k in MUSCLE_GROUP_NAMES},
+                "mechanics": {
+                    "device_mass_g": device_mass_g,
+                    "tipping_torque_nm": 0.0,
+                    "lever_arm_mm": 0.0,
+                    "required_grip_force_n": 0.0,
+                    "peak_mvc_pct": 0.0,
+                },
                 "joint_strain": np.zeros(21, dtype=np.float32),
                 "joints_2d_orig": np.zeros((21, 2), dtype=np.float32),
                 "hands": [],
@@ -817,18 +756,61 @@ class GraspErgonomicsPredictor:
                 "elapsed_ms": elapsed_ms,
             }
 
-        # Render device CoM overlay + 1-hand (21 joints) or 2-hand (42 joints) skeleton (suppressed if occluded)
         canvas = img_rgb.copy()
         if com_overlay is not None:
             canvas = self.render_device_com(canvas, com_overlay)
         if skeleton_visible:
-            for hr in hand_results:
-                tag = f"{hr['anatomical_hand'].upper()} {hr['scores']['overall']:.1f}" if len(hand_results) == 2 else None
-                draw_box = hr["box"] if (len(hand_results) == 2) else (0, 0, w, h)
+            for hr in verified_hands:
+                tag = f"{hr['anatomical_hand'].upper()} {hr['mechanics']['peak_mvc_pct']:.0f}% MVC" if len(verified_hands) == 2 else None
+                draw_box = hr["box"] if len(verified_hands) == 2 else (0, 0, w, h)
                 canvas = self.render_overlay(canvas, draw_box, hr["joints_2d_orig"], hr["joint_strain"], label=tag)
 
-        if len(hand_results) == 1:
-            hr = hand_results[0]
+        def _sweep_thresholds_for_hands(hands_list: List[Dict[str, Any]]) -> Dict[str, Optional[int]]:
+            def eval_mass(mg: float) -> Dict[str, Any]:
+                peaks, torques, clamps, max_st = [], [], [], []
+                for h_item in hands_list:
+                    dm_i = h_item.get("dev_match")
+                    if dm_i is not None:
+                        sp = dm_i["spec"]
+                        m_i = solve_device_com_mechanics(
+                            overhang_ratio=sp.overhang_ratio or 0.0,
+                            width_ratio=sp.width_ratio,
+                            is_landscape=sp.is_landscape,
+                            mass_g=mg,
+                            com_shift_ratio=sp.com_shift_ratio,
+                            aspect_ratio=sp.aspect_ratio,
+                            bilateral_support=sp.bilateral_support,
+                        )
+                        ref_m = dm_i["mechanics"]
+                        posture_p = max(0.0, float(h_item["mechanics"]["peak_mvc_pct"]) - 0.85 * float(ref_m["device_peak_mvc_pct"]))
+                        pk = min(100.0, 0.55 * posture_p + 0.95 * float(m_i["device_peak_mvc_pct"]))
+                        peaks.append(pk)
+                        torques.append(float(m_i["tipping_torque_nm"]))
+                        clamps.append(float(m_i["required_grip_force_n"]))
+                    else:
+                        scale = mg / max(device_mass_g, 10.0)
+                        peaks.append(min(100.0, float(h_item["mechanics"]["peak_mvc_pct"]) * (0.45 + 0.55 * scale)))
+                        torques.append(float(h_item["mechanics"]["tipping_torque_nm"]) * scale)
+                        clamps.append(float(h_item["mechanics"]["required_grip_force_n"]) * scale)
+                    max_st.append(float(np.max(h_item["joint_strain"])))
+                return assess_discomfort_risk(
+                    peak_mvc_pct=max(peaks),
+                    tipping_torque_nm=max(torques),
+                    required_grip_force_n=sum(clamps),
+                    max_joint_strain=max(max_st),
+                )
+            return sweep_mass_discomfort_thresholds(eval_mass, min_mass_g=60, max_mass_g=650, step_g=10)
+
+        if len(verified_hands) == 1:
+            hr = verified_hands[0]
+            risk = assess_discomfort_risk(
+                peak_mvc_pct=float(hr["mechanics"]["peak_mvc_pct"]),
+                tipping_torque_nm=float(hr["mechanics"]["tipping_torque_nm"]),
+                required_grip_force_n=float(hr["mechanics"]["required_grip_force_n"]),
+                max_joint_strain=float(np.max(hr["joint_strain"])),
+                group_mvc=list(hr["muscle_mvc"].values()),
+            )
+            mass_thresh = _sweep_thresholds_for_hands(verified_hands)
             return {
                 "valid_grasp": True,
                 "num_hands": 1,
@@ -837,9 +819,13 @@ class GraspErgonomicsPredictor:
                 "scores": hr["scores"],
                 "scores_raw": hr["scores_raw"],
                 "scores_geo": hr["scores_geo"],
+                "muscle_mvc": hr["muscle_mvc"],
+                "mechanics": hr["mechanics"],
+                "risk": risk,
+                "mass_thresholds": mass_thresh,
                 "joint_strain": hr["joint_strain"],
                 "joints_2d_orig": hr["joints_2d_orig"],
-                "hands": hand_results,
+                "hands": verified_hands,
                 "overlay_image": Image.fromarray(canvas),
                 "detect_status": " | ".join(status_notes),
                 "used_mode": hr["used_mode"],
@@ -852,16 +838,36 @@ class GraspErgonomicsPredictor:
         # Dual-hand combined summary
         palm_centers = [
             (float(hr["joints_2d_orig"][9, 0]) / max(w, 1), float(hr["joints_2d_orig"][9, 1]) / max(h, 1))
-            for hr in hand_results
+            for hr in verified_hands
         ]
-        merged_scores = combine_dual_hand_ergonomics([hr["scores"] for hr in hand_results], palm_centers)
-        merged_raw = np.mean([hr["scores_raw"] for hr in hand_results], axis=0)
+        merged_scores = combine_dual_hand_ergonomics([hr["scores"] for hr in verified_hands], palm_centers)
+        merged_raw = np.mean([hr["scores_raw"] for hr in verified_hands], axis=0)
         merged_raw[5] = merged_scores["com_balance"]
         merged_raw[0] = merged_scores["overall"]
 
-        # Merge top-3 strained joints across both hands with L/R prefix
+        merged_mvc = {
+            k: round(max(verified_hands[0]["muscle_mvc"][k], verified_hands[1]["muscle_mvc"][k]), 1)
+            for k in MUSCLE_GROUP_NAMES
+        }
+        merged_mech = {
+            "device_mass_g": round(float(device_mass_g), 1),
+            "tipping_torque_nm": round(max(hr["mechanics"]["tipping_torque_nm"] for hr in verified_hands), 4),
+            "lever_arm_mm": round(max(hr["mechanics"]["lever_arm_mm"] for hr in verified_hands), 1),
+            "required_grip_force_n": round(sum(hr["mechanics"]["required_grip_force_n"] for hr in verified_hands), 2),
+            "peak_mvc_pct": round(max(hr["mechanics"]["peak_mvc_pct"] for hr in verified_hands), 1),
+        }
+        merged_strain = np.maximum(verified_hands[0]["joint_strain"], verified_hands[1]["joint_strain"])
+        merged_risk = assess_discomfort_risk(
+            peak_mvc_pct=float(merged_mech["peak_mvc_pct"]),
+            tipping_torque_nm=float(merged_mech["tipping_torque_nm"]),
+            required_grip_force_n=float(merged_mech["required_grip_force_n"]),
+            max_joint_strain=float(np.max(merged_strain)),
+            group_mvc=list(merged_mvc.values()),
+        )
+        mass_thresh = _sweep_thresholds_for_hands(verified_hands)
+
         all_joint_strains: List[Tuple[str, float]] = []
-        for hr in hand_results:
+        for hr in verified_hands:
             prefix = "L:" if hr["anatomical_hand"] == "left" else "R:"
             for j_idx in range(21):
                 all_joint_strains.append((f"{prefix}{JOINT_NAMES[j_idx]}", round(float(hr["joint_strain"][j_idx]), 2)))
@@ -871,32 +877,35 @@ class GraspErgonomicsPredictor:
             "valid_grasp": True,
             "num_hands": 2,
             "skeleton_visible": True,
-            "hand_presence": round(float(min(hr["hand_presence"] for hr in hand_results)), 3),
+            "hand_presence": round(float(min(hr["hand_presence"] for hr in verified_hands)), 3),
             "scores": merged_scores,
             "scores_raw": merged_raw,
             "scores_geo": None,
-            "joint_strain": np.maximum(hand_results[0]["joint_strain"], hand_results[1]["joint_strain"]),
-            "joints_2d_orig": hand_results[0]["joints_2d_orig"],
-            "hands": hand_results,
+            "muscle_mvc": merged_mvc,
+            "mechanics": merged_mech,
+            "risk": merged_risk,
+            "mass_thresholds": mass_thresh,
+            "joint_strain": merged_strain,
+            "joints_2d_orig": verified_hands[0]["joints_2d_orig"],
+            "hands": verified_hands,
             "overlay_image": Image.fromarray(canvas),
             "detect_status": " | ".join(status_notes),
-            "used_mode": f"dual_hand ({hand_results[0]['used_mode']})",
-            "disagreement": max(hr["disagreement"] for hr in hand_results),
-            "is_calibrated": any(hr["is_calibrated"] for hr in hand_results),
+            "used_mode": f"dual_hand ({verified_hands[0]['used_mode']})",
+            "disagreement": max(hr["disagreement"] for hr in verified_hands),
+            "is_calibrated": any(hr["is_calibrated"] for hr in verified_hands),
             "top3_strain_joints": all_joint_strains[:3],
             "elapsed_ms": elapsed_ms,
         }
 
     @staticmethod
     def render_device_com(img_rgb: np.ndarray, com_overlay: Dict[str, Any]) -> np.ndarray:
-        """Draw subtle detected device outline and (in single-hand mode) physical CoM lever arm."""
         canvas = img_rgb.copy()
         h, w = canvas.shape[:2]
         scale = max(1.0, min(h, w) / 480.0)
-        dx1, dy1, dx2, dy2 = com_overlay["device"]["box"]
+        raw_box = com_overlay["device"].get("bbox", com_overlay["device"].get("box", (0, 0, 0, 0)))
+        dx1, dy1, dx2, dy2 = [int(round(v)) for v in raw_box]
         cyan = (56, 189, 248)
         thick = max(1, int(1.8 * scale))
-        # Dashed rectangle around detected device
         dash = max(8, int(10 * scale))
         for x in range(dx1, dx2, dash * 2):
             cv2.line(canvas, (x, dy1), (min(dx2, x + dash), dy1), cyan, thick, cv2.LINE_AA)
@@ -947,10 +956,7 @@ class GraspErgonomicsPredictor:
                 (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, font_sc, thick)
                 tx, ty = x1 + 6, max(th + 8, y1 + int(22 * scale))
                 cv2.rectangle(canvas, (tx - 4, ty - th - 5), (tx + tw + 6, ty + 5), (15, 23, 42), -1)
-                cv2.putText(
-                    canvas, label, (tx, ty),
-                    cv2.FONT_HERSHEY_SIMPLEX, font_sc, (255, 255, 255), thick, cv2.LINE_AA,
-                )
+                cv2.putText(canvas, label, (tx, ty), cv2.FONT_HERSHEY_SIMPLEX, font_sc, (255, 255, 255), thick, cv2.LINE_AA)
 
         for a, b in HAND_BONES:
             pt_a = (int(round(uv_orig[a, 0])), int(round(uv_orig[a, 1])))
@@ -970,232 +976,123 @@ class GraspErgonomicsPredictor:
 
 
 MODE_CHOICES = [
-    ("Hybrid Ensemble (YOHO ONNX + Sanity-Gated MediaPipe 3D + Physical CoM, Recommended)", "ensemble"),
-    ("Visual YOHO ONNX Only (Occlusion-Robust + Physical CoM)", "visual_only"),
-    ("MediaPipe 3D Skeleton Formula Only (Reference Baseline)", "geo_only"),
+    ("Pure-ONNX SimCC + MyoHand 39-Muscle Equilibrium (Recommended)", "ensemble"),
+    ("Visual SimCC ONNX + Newtonian Device CoM", "visual_only"),
+    ("MyoHand 39-Muscle 3D Static Solver Only", "myohand_only"),
 ]
 
 
 def build_gradio_demo(predictor: GraspErgonomicsPredictor) -> gr.Blocks:
     def run_single(
         image: Optional[Image.Image],
-        auto_crop: bool,
+        device_mass_g: float,
+        com_shift_ratio: float,
         dual_hand: bool,
         force_flip: bool,
         mode: str,
         vis_weight: float,
     ):
         if image is None:
-            return None, "Please upload a photo of one or both hands holding a smartphone or handheld device.", None
+            return None, "Please upload a photo of one or both hands holding a smartphone or handheld device.", None, None
 
         res = predictor.predict(
             image,
-            auto_crop=auto_crop,
             force_flip=force_flip,
             mode=mode,
             visual_weight=vis_weight,
             dual_hand=dual_hand,
+            device_mass_g=device_mass_g,
+            com_shift_ratio=com_shift_ratio,
         )
         if not res["valid_grasp"]:
             refusal_md = (
                 "### No Valid Handheld Grasp Detected\n"
                 f"**Status:** {res['detect_status']}  \n"
-                f"**Latency:** {res['elapsed_ms']:.1f} ms\n\n"
-                "Tip: Frame one or both hands holding the device clearly and close enough to fill ~40–80% of the view."
+                f"**Latency:** {res['elapsed_ms']:.1f} ms"
             )
-            return res["overlay_image"], refusal_md, pd.DataFrame()
+            return res["overlay_image"], refusal_md, pd.DataFrame(), pd.DataFrame()
 
         s = res["scores"]
-        level_text, level_color = comfort_level(s["overall"])
-        advice_list = generate_ergonomic_advice(s)
+        mech = res["mechanics"]
+        mvc = res["muscle_mvc"]
+        risk = res["risk"]
+        mt = res["mass_thresholds"]
+        risk_color = {"safe": "#16a34a", "elevated": "#d97706", "discomfort": "#dc2626"}[risk["level"]]
+        safe_g = f"<= {mt['sustained_limit_g']} g" if mt["sustained_limit_g"] is not None else "Already >15% MVC at 60 g"
+        disc_g = f">= {mt['discomfort_onset_g']} g" if mt["discomfort_onset_g"] is not None else "> 650 g"
+        triggers_md = "\n".join([f"- {t}" for t in risk["triggers"]]) if risk["triggers"] else "- All mechanical and musculoskeletal thresholds within sustained-hold limits."
+        top_strain_str = ", ".join([f"`{name}` ({int(round(val * 100))}%)" for name, val in res["top3_strain_joints"]])
 
-        cal_tag = "(Lab Subjective Calibration Active)" if res["is_calibrated"] else "(Biomechanical Baseline)"
-        top_strain_str = ", ".join([f"`{name}` ({val:.2f})" for name, val in res["top3_strain_joints"]])
-        advice_md = "\n".join([f"- {line}" for line in advice_list])
-
-        disagree_md = ""
-        if res["disagreement"] > 1.8:
-            disagree_md = (
-                f"\n> **Branch Disagreement Notice**: Visual ONNX and MediaPipe 3D scores differ by **{res['disagreement']:.1f} pts**.\n"
-            )
-
-        hand_breakdown = ""
-        if res["num_hands"] == 2:
-            h0, h1 = res["hands"][0], res["hands"][1]
-            hand_breakdown = (
-                f"**Bilateral Breakdown:** {h0['anatomical_hand'].title()} Hand **{h0['scores']['overall']:.1f}/10** | "
-                f"{h1['anatomical_hand'].title()} Hand **{h1['scores']['overall']:.1f}/10**  \n"
-            )
-
-        occ_note = ""
-        if not res.get("skeleton_visible", True):
-            occ_note = (
-                "\n> **Heavy Occlusion Notice**: A handheld device was detected, but the supporting hand is too occluded for reliable 2D landmarks. "
-                "The skeleton overlay is intentionally suppressed; the score below is a visual-only estimate.\n"
-            )
         summary_md = f"""
-### Overall Grasp Comfort: <span style="color:{level_color}; font-size:1.5em;">**{s['overall']:.1f} / 10.0**</span>
-**Rating Level:** {level_text} {cal_tag}  
-{hand_breakdown}**Hands Evaluated:** `{res['num_hands']}` | **Presence Confidence:** `{res['hand_presence']:.2f}` | **Mode:** `{res['used_mode']}` | **Latency:** **{res['elapsed_ms']:.1f} ms**  
-**Detection Status:** {res['detect_status']}
-{occ_note}{disagree_md}
+### Peak Muscle Load: <span style="color:{risk_color}; font-size:1.5em;">**{mech['peak_mvc_pct']:.1f}% MVC**</span> — {risk['badge']}
+**Discomfort Assessment:** {risk['headline']}  
+**Mass Tolerance Budget (`60–650 g`):** Sustained Safe **`{safe_g}`** | Potential Discomfort **`{disc_g}`**  
+**Newtonian Mechanics (`{mech['device_mass_g']:.0f} g`):** Tipping Torque **`{mech['tipping_torque_nm']:.3f} N·m`** | Lever Arm **`{mech['lever_arm_mm']:.1f} mm`** | Anti-Slip Clamp **`{mech['required_grip_force_n']:.2f} N`** | Rohmert Hold **`{risk['endurance_label']}`**  
+**Hands:** `{res['num_hands']}` | **Presence:** `{res['hand_presence']:.2f}` | **Engine:** `{res['used_mode']}` | **Latency:** **{res['elapsed_ms']:.1f} ms**
+
 ---
-#### Top Strained / Deviated Joints (Green = Relaxed, Yellow = Moderate, Red = High Load)
+#### Triggered Thresholds
+{triggers_md}
+
+#### Peak Joint Kinematic Load
 {top_strain_str}
-
-#### Ergonomic Observations & Recommendations
-{advice_md}
 """
-        vis_arr = res["scores_raw"]
-        geo_arr = res["scores_geo"]
-        rows = []
-        for idx, key in enumerate(SUBSCORE_NAMES):
-            row: Dict[str, Any] = {
-                "Ergonomic Dimension": SUBSCORE_LABELS[key],
-                "Final Score (0-10)": s[key],
+        mech_rows = [
+            {"Physical Metric": "Tipping Torque (N·m)", "Value": f"{mech['tipping_torque_nm']:.3f} N·m", "Sustained Reference": "<= 0.045 N·m"},
+            {"Physical Metric": "CoM Lever Arm (mm)", "Value": f"{mech['lever_arm_mm']:.1f} mm", "Sustained Reference": "Minimized near palm CoM"},
+            {"Physical Metric": "Anti-Slip Clamp Force (N)", "Value": f"{mech['required_grip_force_n']:.2f} N", "Sustained Reference": "<= 5.0 N"},
+            {"Physical Metric": "Rohmert Endurance", "Value": risk["endurance_label"], "Sustained Reference": ">15 min at <=15% MVC"},
+            {"Physical Metric": "Mass Budget (Safe / Discomfort)", "Value": f"{safe_g} / {disc_g}", "Sustained Reference": f"Evaluated at {mech['device_mass_g']:.0f} g"},
+        ]
+        mvc_rows = [
+            {
+                "MyoHand Muscle Group": MUSCLE_GROUP_LABELS[k],
+                "Estimated Recruitment (%MVC)": f"{mvc[k]:.1f}%",
+                "Rohmert Endurance Zone": "Effortless (<8%)" if mvc[k] < 8.0 else ("Sustained OK (8-15%)" if mvc[k] <= 15.0 else "Fatigue Risk (>15%)"),
             }
-            if res["num_hands"] == 2:
-                h0, h1 = res["hands"][0], res["hands"][1]
-                row[f"{h0['anatomical_hand'].title()} Hand"] = h0["scores"][key]
-                row[f"{h1['anatomical_hand'].title()} Hand"] = h1["scores"][key]
-            else:
-                row["Visual ONNX Branch"] = round(float(vis_arr[idx]), 1)
-                row["MediaPipe 3D Branch"] = round(float(geo_arr[idx]), 1) if geo_arr is not None else "Not Detected"
-            rows.append(row)
-        table_df = pd.DataFrame(rows)
-        return res["overlay_image"], summary_md, table_df
+            for k in MUSCLE_GROUP_NAMES
+        ]
+        return res["overlay_image"], summary_md, pd.DataFrame(mvc_rows), pd.DataFrame(mech_rows)
 
-    def run_batch(
-        files: Optional[List[Any]],
-        auto_crop: bool,
-        dual_hand: bool,
-        force_flip: bool,
-        mode: str,
-        vis_weight: float,
-    ):
-        if not files:
-            return pd.DataFrame(), None
-
-        rows = []
-        for f in files:
-            path = Path(f.name if hasattr(f, "name") else str(f))
-            try:
-                img = Image.open(path).convert("RGB")
-                res = predictor.predict(
-                    img, auto_crop=auto_crop, force_flip=force_flip, mode=mode,
-                    visual_weight=vis_weight, dual_hand=dual_hand,
-                )
-                if not res["valid_grasp"]:
-                    rows.append({
-                        "filename": path.name,
-                        "num_hands": 0,
-                        "hand_presence": res["hand_presence"],
-                        "rating_level": "Rejected (No valid grasp)",
-                    })
-                    continue
-                s = res["scores"]
-                level_text, _ = comfort_level(s["overall"])
-                rows.append({
-                    "filename": path.name,
-                    "num_hands": res["num_hands"],
-                    "hand_presence": res["hand_presence"],
-                    "overall_0_10": s["overall"],
-                    "rating_level": level_text,
-                    "thumb_0_10": s["thumb"],
-                    "finger_posture_0_10": s["finger_posture"],
-                    "splay_synergy_0_10": s["splay_synergy"],
-                    "grip_arch_0_10": s["grip_arch"],
-                    "com_balance_0_10": s["com_balance"],
-                    "top_strain_joint": res["top3_strain_joints"][0][0] if res["top3_strain_joints"] else "",
-                })
-            except Exception as exc:
-                rows.append({"filename": path.name, "rating_level": f"Failed to read: {exc}"})
-
-        df = pd.DataFrame(rows)
-        tmp_csv = Path(tempfile.gettempdir()) / "yoho_batch_results.csv"
-        df.to_csv(tmp_csv, index=False, encoding="utf-8-sig")
-        return df, str(tmp_csv)
-
-    with gr.Blocks(title="YOHO v0.4 — Grasp Ergonomics Evaluator (0-10)") as demo:
+    with gr.Blocks(title="YOHO v1.0 — Pure-ONNX Musculoskeletal Grasp Mechanics") as demo:
         gr.Markdown(
             """
-            # YOHO (You Only Hold Once) v0.4 — Single & Dual-Hand Grasp Ergonomics Evaluator (0–10)
-            Upload a photo of **one or both hands** holding a smartphone, controller, mouse, or handheld tool to evaluate **0–10 ergonomic comfort**, inspect **5 interpretable biomechanical dimensions** (including **Center-of-Mass tipping torque**), and visualize **21- or 42-joint strain X-ray overlays** with automatic non-hand refusal.
+            # YOHO (You Only Hold Once) v1.0 — Pure-ONNX Musculoskeletal Grasp Mechanics
+            **Zero MediaPipe · Zero TFLite · Zero PyTorch required at runtime.** Solves **23-DoF × 39-Muscle MyoHand static equilibrium** (`%MVC`), Newtonian overturning torque (`N·m`), Rohmert endurance, and exact device mass discomfort thresholds (`g`) from a single photo.
             """
         )
+        with gr.Row():
+            with gr.Column(scale=1):
+                in_img = gr.Image(type="pil", label="Upload Grasp Photo (1 or 2 Hands)")
+                with gr.Row():
+                    in_mass = gr.Slider(60, 650, value=200, step=5, label="Device Mass (g) — drag to test discomfort onset")
+                    in_shift = gr.Slider(-0.22, 0.22, value=0.0, step=0.01, label="Hardware CoM Shift (-Bottom / +Top)")
+                in_mode = gr.Radio(choices=MODE_CHOICES, value="ensemble", label="Solver Mode")
+                in_weight = gr.Slider(0.0, 1.0, value=0.55, step=0.05, label="Neural SimCC Weight")
+                with gr.Row():
+                    chk_dual = gr.Checkbox(value=True, label="Dual-Hand (42 Joints)")
+                    chk_flip = gr.Checkbox(value=False, label="Mirror Image")
+                btn_eval = gr.Button("Solve Musculoskeletal Mechanics", variant="primary")
+            with gr.Column(scale=1):
+                out_img = gr.Image(type="pil", label="21 / 42-Joint SimCC Strain & CoM Torque Overlay")
+                out_md = gr.Markdown()
+                out_mvc = gr.Dataframe(label="MyoHand 39-Muscle Recruitment (%MVC)", interactive=False)
+                out_mech = gr.Dataframe(label="Newtonian Mechanics & Mass Budget", interactive=False)
 
-        with gr.Tab("Single / Dual-Hand Diagnosis"):
-            with gr.Row():
-                with gr.Column(scale=1):
-                    in_img = gr.Image(type="pil", label="Upload Grasp Photo (Single or Two-Hand, Wide or Close-Up)")
-                    in_mode = gr.Radio(choices=MODE_CHOICES, value="ensemble", label="Evaluation Mode")
-                    in_weight = gr.Slider(
-                        minimum=0.0, maximum=1.0, value=0.70, step=0.05,
-                        label="Visual ONNX Weight in Ensemble Mode",
-                    )
-                    chk_crop = gr.Checkbox(
-                        value=True,
-                        label="Smart Adaptive Framing (auto-crops wide/off-center shots; keeps full frame on close-ups)",
-                    )
-                    chk_dual = gr.Checkbox(
-                        value=True,
-                        label="Enable Dual-Hand Evaluation (42-joint Left + Right X-ray & bilateral CoM counterbalance)",
-                    )
-                    chk_flip = gr.Checkbox(value=False, label="Manual Horizontal Flip (optional for mirrored selfies)")
-                    btn_eval = gr.Button("Evaluate Grasp", variant="primary")
-                with gr.Column(scale=1):
-                    out_img = gr.Image(type="pil", label="21 / 42-Joint Strain X-Ray Overlay (Green -> Yellow -> Red)")
-                    out_md = gr.Markdown()
-                    out_table = gr.Dataframe(label="Sub-Score Breakdown (0–10)", interactive=False)
-
-            btn_eval.click(
-                fn=run_single,
-                inputs=[in_img, chk_crop, chk_dual, chk_flip, in_mode, in_weight],
-                outputs=[out_img, out_md, out_table],
-            )
-
-        with gr.Tab("Batch Evaluation (CSV Export)"):
-            gr.Markdown("Upload multiple prototype / participant grasp photos at once to generate a 0–10 comparison table and export CSV.")
-            in_files = gr.File(file_count="multiple", file_types=["image"], label="Upload Batch Photos")
-            with gr.Row():
-                b_mode = gr.Dropdown(choices=MODE_CHOICES, value="ensemble", label="Evaluation Mode")
-                b_weight = gr.Slider(0.0, 1.0, value=0.70, step=0.05, label="Visual ONNX Weight")
-            with gr.Row():
-                b_crop = gr.Checkbox(value=True, label="Smart Adaptive Framing")
-                b_dual = gr.Checkbox(value=True, label="Enable Dual-Hand Evaluation")
-                b_flip = gr.Checkbox(value=False, label="Flip All Images Horizontally")
-            btn_batch = gr.Button("Run Batch Evaluation", variant="primary")
-            out_batch_df = gr.Dataframe(label="Batch Results", interactive=False)
-            out_csv = gr.File(label="Download CSV (Excel / SPSS / R Ready)")
-
-            btn_batch.click(
-                fn=run_batch,
-                inputs=[in_files, b_crop, b_dual, b_flip, b_mode, b_weight],
-                outputs=[out_batch_df, out_csv],
-            )
-
-        with gr.Tab("Download ONNX Model"):
-            gr.Markdown(
-                f"""
-                ### Download Lightweight CPU-Ready Model (Zero PyTorch Required)
-                Currently loaded checkpoint: `{predictor.checkpoint_path.name}` (~9.0M params, ~12–15 ms/hand on standard CPU).
-                """
-            )
-            gr.File(value=str(predictor.checkpoint_path), label="Download Model Checkpoint")
-
+        btn_eval.click(
+            fn=run_single,
+            inputs=[in_img, in_mass, in_shift, chk_dual, chk_flip, in_mode, in_weight],
+            outputs=[out_img, out_md, out_mvc, out_mech],
+        )
     return demo
 
 
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Launch Gradio UI for YOHO v0.4 0-10 Grasp Ergonomics Evaluation")
-    p.add_argument(
-        "--checkpoint",
-        type=str,
-        default=str(DEFAULT_ONNX_REL_PATH),
-        help="Path to yoho_v0_4.onnx (or yoho_v0_3.onnx / best_model.pt)",
-    )
-    p.add_argument("--calibrator", type=str, default=None, help="Optional lab_calibrator.json")
-    p.add_argument("--share", action="store_true", help="Create public Gradio link")
+    p = argparse.ArgumentParser(description="Launch YOHO v1.0 Pure-ONNX Musculoskeletal Grasp Evaluator")
+    p.add_argument("--checkpoint", type=str, default=str(DEFAULT_BIOMECH_ONNX_REL))
+    p.add_argument("--det-checkpoint", type=str, default=None)
+    p.add_argument("--calibrator", type=str, default=None)
+    p.add_argument("--share", action="store_true")
     p.add_argument("--port", type=int, default=7860)
     return p.parse_args()
 
@@ -1203,6 +1100,6 @@ def parse_args() -> argparse.Namespace:
 if __name__ == "__main__":
     args = parse_args()
     ckpt_path = ensure_checkpoint(args.checkpoint)
-    predictor = GraspErgonomicsPredictor(ckpt_path, calibrator_path=args.calibrator)
+    predictor = GraspErgonomicsPredictor(ckpt_path, det_checkpoint_path=args.det_checkpoint, calibrator_path=args.calibrator)
     app = build_gradio_demo(predictor)
     app.launch(server_port=args.port, share=args.share)

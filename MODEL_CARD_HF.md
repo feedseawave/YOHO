@@ -1,6 +1,6 @@
 ---
 license: other
-license_name: freihand-non-commercial
+license_name: research-non-commercial
 license_link: https://lmb.informatik.uni-freiburg.de/projects/freihand/
 pipeline_tag: keypoint-detection
 library_name: onnx
@@ -8,70 +8,87 @@ tags:
   - computer-vision
   - keypoint-detection
   - hand-pose
-  - human-factors
+  - biomechanics
+  - musculoskeletal
   - ergonomics
+  - human-factors
   - grasp-evaluation
   - dual-hand
+  - simcc
   - onnx
   - cpu-inference
   - onnxruntime-web
 datasets:
   - FreiHAND
+  - COCO-WholeBody
 ---
 
-# YOHO (You Only Hold Once) v0.4 — Handheld Grasp Ergonomics Evaluator
+# YOHO (You Only Hold Once) v1.0 — Pure-ONNX Musculoskeletal Grasp Ergonomics
 
-![YOHO v0.4 Hero Showcase](assets/yoho_hero_showcase.jpg)
+![YOHO v1.0 CC0 Showcase](assets/showcase_grid_v1_0.jpg)
 
-**YOHO** predicts **0–10 handheld grasp ergonomic comfort scores**, **5 interpretable biomechanical dimensions** (including portrait top-heavy and landscape lateral-cantilever **Center-of-Mass tipping torque**), **21-joint discomfort strain**, and **`hand_presence` confidence** from a single RGB photo — running **100% locally on CPU (`~10.8 ms/hand` via `onnxruntime`) or directly in the browser (`onnxruntime-web` WASM)**.
+**YOHO v1.0** is a **100% MediaPipe-free, PyTorch-free pure-ONNX** handheld grasp ergonomics and musculoskeletal load evaluator. From a single RGB photo, two self-trained ONNX models + an exact **23-DoF × 39-Muscle MyoHand static-equilibrium solver** predict:
 
-- **Try It Live in Your Browser (100% Local WASM, Zero Upload):** [Hugging Face Space (`feedseawave/YOHO`)](https://huggingface.co/spaces/feedseawave/YOHO)
-- **Source Code, Colab Notebook & Gradio App:** [GitHub (`feedseawave/YOHO`)](https://github.com/feedseawave/YOHO)
+- **Sub-pixel 21- or 42-joint 2D skeletons** (`512`-bin SimCC over a `64×64` FPN) and 3D hand pose;
+- **Newtonian rigid-body device mechanics & Rohmert endurance**: overturning tipping torque $\tau = m g d_\perp$ (`N·m`), CoM lever arm (`mm`), minimum anti-slip clamping force (`N`), and classical **Rohmert (1973)** isometric endurance (`min`), parameterized live by configurable **Device Mass (`60–650 g`)** and **Hardware CoM Shift**;
+- **Musculoskeletal recruitment (`%MVC`)** across **6 clinically interpretable MyoHand muscle groups** (*Thenar & Thumb Base, Thumb Pinch & Reach, Index/FDI Intrinsics, Extrinsic Flexors, Pinky/Hypothenar Shelf, Wrist Torque Stabilizers*) via Crowninshield–Brand bounded quadratic optimization;
+- **Multi-Factor Discomfort Warning & Live Mass Tolerance Bar (`60–650 g`)**: replaces arbitrary subjective comfort ratings with an objective multi-threshold discomfort indicator (`>15% MVC` Rohmert sustained limit, `>0.045 N·m` torque, `>5.0 N` clamp, or extreme joint ROM load) and sweeps `60–650 g` in real time to reveal the exact gram threshold where a grasp crosses from sustained-safe into fatigue & discomfort;
+- **Strict Two-Stage Open-World Non-Hand & Standalone-Device Refusal** (`100%` refusal on croissants, cups, laptops, books, and standalone desk phones).
 
-## Honest 3-Stage Runtime Architecture (Files Hosted Here)
+- **Try Live in Browser (100% Local Pure-ONNX WASM, Zero MediaPipe, Zero Upload):** [Hugging Face Space (`feedseawave/YOHO`)](https://huggingface.co/spaces/feedseawave/YOHO)
+- **Source Code, Training Scripts, Colab Notebook & Gradio App:** [GitHub (`feedseawave/YOHO`)](https://github.com/feedseawave/YOHO)
 
-Because a single 9M model trained solely on 32k bare-hand FreiHAND poses (with synthetic phones) cannot match million-scale pretrained open-world detectors on arbitrary wild backgrounds or pixel-level 2D finger localization, YOHO v0.4 ships an **out-of-the-box 3-stage hybrid pipeline** where each model stays within its proven strengths:
+## Hosted Pure-ONNX Models (Zero Third-Party Runtime Binaries)
 
-| File | Size | License | Role in Pipeline |
+| File | Size | Params | Role in YOHO v1.0 Pipeline |
 | :--- | :---: | :---: | :--- |
-| `yoho_v0_4.onnx` | 35.37 MB | FreiHAND (Research / Non-Commercial) | **9.12M ConvNeXt-Pico Spatial FPN + DSNT**: 0–10 ergonomic comfort, 5 sub-scores, 21-joint strain, visual CoM, and device-gated heavy-occlusion verification |
-| `hand_landmarker.task` | ~7.5 MB | Apache 2.0 (Google MediaPipe) | **Stage-1 Hand Localization** (`orig → 30% pad`): accurate 21/42-joint 2D skeleton overlay and sanity-gated 3D angles (Python ensemble mode) |
-| `efficientdet_lite0.tflite` | 4.60 MB | Apache 2.0 (Google MediaPipe) | **Stage-2 Device Detection**: locates `cell phone` / `remote` boxes to approximate CoM via the 2D box center (uniform-mass assumption) and support dual-stage non-hand filtering |
-| `yoho_v0_3.onnx` | 33.77 MB | FreiHAND (Research / Non-Commercial) | Archived legacy v0.3 checkpoint (8.71M) |
+| `yoho_det.onnx` | **17.50 MB** | **4.58M** | **Stage-1 Open-World Detector** (`MobileNetV3-Large + BiFPN/PANet`, `384×384`, QFL+GIoU): detects `hand` & `device` boxes (`~10 ms` desktop CPU) with `98.5%` open-world negative refusal |
+| `yoho_biomech.onnx` | **41.17 MB** | **10.76M** | **Stage-2 SimCC + Biomechanics Net** (`ConvNeXt-Pico + 64×64 FPN + 512-bin SimCC`, `256×256`): predicts 2D/3D hand joints, 6-group MyoHand `%MVC`, 21-joint strain, 0–10 comfort scores, `hand_presence`, and handedness |
+| `yoho_v0_4.onnx` | 35.37 MB | 9.12M | Archived v0.4 checkpoint (legacy 3-stage hybrid) |
+| `yoho_v0_3.onnx` | 33.77 MB | 8.71M | Archived v0.3 checkpoint |
 
-All three runtime files are mirrored directly in this Hugging Face repository for reliable, single-origin loading with automatic browser Cache API / local disk caching.
+*(MediaPipe `hand_landmarker.task` and `efficientdet_lite0.tflite` are completely removed from the v1.0 runtime.)*
 
-## Standalone `yoho_v0_4.onnx` Benchmarks
+## Benchmarks (YOHO v1.0)
 
-Trained on leakage-free 250-pose contiguous block splits of **FreiHAND** (20 base epochs @ 78,180 samples/epoch + 5 warm-start polish epochs @ 52,120 samples/epoch with sharp mask-extracted real-photo hard negatives). Evaluated on the **v0.4 wild-framing benchmark** (`±25°` tilt, `0.56–0.80×` scale, random shift, 55% 3D-perspective dark/bright-UI phone occlusion, and 10–12% hard negatives).
+Trained across **FreiHAND** (`32,560` 3D poses solved through the 23-DoF × 39-Muscle MyoHand equilibrium engine + 3D-perspective phone augmentation) and **COCO 2017 / COCO-WholeBody v1.0** (`97,750` multi-scale detector images + `48,000` real wild hand crops with `20,580` 3D-verified offline distilled labels, `3,149` real phone-in-hand CoM mechanics labels, and `10,560` real open-world hard-negative crops).
 
-> **Label Provenance:** FreiHAND provides 3D hand keypoints only (no comfort ratings). All 0–10 targets are **deterministic, rule-based heuristic biomechanical proxy scores** computed from 3D joint angles and synthetic phone geometry (`src/ergonomics.py`), **not human subjective ratings**. The metrics below measure agreement with that proxy formula (and in-domain negative accuracy), not correlation with human participant ratings.
+> **Label Provenance:** All 0–10 comfort scores and `%MVC` training targets are **deterministic biomechanical simulation outputs** computed from 3D hand kinematics, Newtonian torque balance, and OpenSim/MyoHand anatomical parameters (`src/biomechanics.py`), **not human subjective ratings or surface-EMG recordings**. Use `src/calibrate.py` (RidgeCV) with 30–100 lab participant ratings to calibrate to human subjective perception.
 
-| Metric | Val (Best, Epoch 25) | Unseen Test Split |
-| :--- | :---: | :---: |
-| **Overall 0–10 MAE** | `0.674` | `0.676` |
-| **Overall RMSE** | `0.879` | `0.884` |
-| **CoM Torque Balance MAE (`com_balance`)** | `0.594` | `0.590` |
-| **2D Keypoint MAE (normalized image coords)** | `0.0274` | `0.0268` |
-| **Rank Correlation (Spearman ρ)** | `0.840` | `0.833` |
-| **Linear Correlation (Pearson r)** | `0.844` | `0.841` |
-| **Non-Hand Presence Accuracy (in-domain)** | `1.000` | `1.000` |
+| Benchmark Split | Metric | YOHO v1.0 |
+| :--- | :--- | :---: |
+| **FreiHAND Unseen Test Split** | **0–10 Overall MAE** | **`0.561`** |
+| **FreiHAND Unseen Test Split** | **CoM Torque Balance MAE** | **`0.393`** |
+| **FreiHAND Unseen Test Split** | **6-Group MyoHand `%MVC` MAE** | **`5.83%`** |
+| **FreiHAND Unseen Test Split** | **512-Bin SimCC 2D MAE (norm.)** | **`0.0164`** |
+| **FreiHAND Unseen Test Split** | **Spearman ρ / Pearson r** | **`0.876` / `0.873`** |
+| **FreiHAND Unseen Test Split** | **Hand Presence Accuracy** | **`1.000`** |
+| **COCO-WholeBody Wild Val (`4,200` crops)** | **Hand Presence Accuracy** | **`0.995`** |
+| **COCO-WholeBody Wild Val (`4,200` crops)** | **512-Bin SimCC 2D MAE (norm.)** | **`0.0389`** |
+| **COCO-WholeBody Wild Val (`4,200` crops)** | **6-Group MyoHand `%MVC` MAE** | **`9.57%`** |
+| **Stage-1 Detector Val (`4,392` images)** | **Open-World Negative Refusal** | **`0.985`** |
+| **Stage-1 Detector Val (`4,392` images)** | **Device Recall / Hand Recall** | **`0.763` / `0.728`** |
+| **Wild CC0 Real-Photo Sanity Check (`28` photos)** | **Grasp Detection Rate** | **`27 / 28` (`96.4%`)** |
+| **Hand-Free Negative Sanity Check (`8` photos)** | **Clean Refusal (Croissant, Desk Phones, Cups, Laptops)** | **`8 / 8` (`100%`)** |
 
-![YOHO v0.4 Training Curves](assets/training_curves_v0_4.png)
+![YOHO v1.0 Training Curves](assets/training_curves_v1_0.png)
 
-## Raw Model Outputs (`yoho_v0_4.onnx`)
+## Raw ONNX Input / Output Contract
 
-Given a single `224×224` aspect-preserving (`BORDER_REPLICATE` letterbox) ImageNet-normalized RGB tensor (`image: [B, 3, 224, 224]`):
-1. `scores [B, 6]` in `[0, 10]`: `[overall, thumb, finger_posture, splay_synergy, grip_arch, com_balance]`
-2. `joint_strain [B, 21]` in `[0, 1]`: per-joint discomfort strain (standard 21-joint hand skeleton)
-3. `joints_2d [B, 21, 2]` in `[0, 1]`: auxiliary normalized 2D image-plane joint coordinates (DSNT soft-argmax)
-4. `hand_presence [B, 1]` in `[0, 1]`: hand-presence probability used inside the device-gated heavy-occlusion fallback (`>= 0.78`)
+1. **`yoho_det.onnx`**
+   - Input: `image [B, 3, 384, 384]` (ImageNet-normalized RGB, `114`-padded letterbox)
+   - Output: `detections [B, 3024, 6]` = `[x1, y1, x2, y2, hand_score, device_score]` in normalized `[0, 1]` letterbox coords.
+2. **`yoho_biomech.onnx`**
+   - Input: `image [B, 3, 256, 256]` (ImageNet-normalized RGB, `1.80×` square `BORDER_REPLICATE` hand context crop)
+   - Outputs:
+     - `scores [B, 6]` in `[0, 10]`: `[overall, thumb, finger_posture, splay_synergy, grip_arch, com_balance]`
+     - `muscle_mvc [B, 6]` in `[0, 100]`: 6 MyoHand muscle group `%MVC` predictions
+     - `joint_strain [B, 21]` in `[0, 1]`: per-joint discomfort load
+     - `joints_2d [B, 21, 2]` in `[0, 1]`: sub-pixel `512`-bin SimCC 2D coordinates
+     - `joints_3d [B, 21, 3]`: wrist-centered palm-normalized 3D skeleton
+     - `hand_meta [B, 2]` in `[0, 1]`: `[hand_presence, is_right_hand]`
 
-## Explicit Boundaries & Limitations
-- Intended for **Human Factors / UX / Ergonomics research prototyping** and comparative handheld grasp screening.
-- **Heuristic Proxy Labels**: Scores reflect a hand-crafted biomechanical formula over 3D joint angles and synthetic phone geometry (`src/ergonomics.py`), not human subjective ratings. Use `src/calibrate.py` (RidgeCV) with 30–100 lab participant ratings to align to real user perception.
-- **2D Uniform-Mass CoM Approximation**: The runtime device CoM uses the detected 2D bounding-box center and assumes uniform mass distribution (ignoring internal weight asymmetry such as heavy camera modules).
-- **2D Skeleton & Open-World Refusal**: When used completely standalone (without MediaPipe), `yoho_v0_4.onnx`'s `14×14` keypoint head is coarse on heavily tilted/cropped wild photos and its `hand_presence` head has limited exposure to out-of-distribution objects (e.g., food/pets). Always use the full 3-stage pipeline in `src/app.py` or `web_demo/` for real-world photos. On straight-on vertical holds, fingers hidden behind the phone are estimated by MediaPipe and may compress slightly toward the visible edge.
-- **Monocular Contact Force & Mass**: Single-view 2D RGB cannot observe hidden fingertip contact force, actual device mass, or cumulative fatigue over extended use.
-- **Heavy Occlusion**: When a phone is detected without visible hand landmarks (e.g., gloved or tightly cropped hand), the pipeline suppresses the 2D skeleton and clearly labels the output as a visual-only occluded estimate.
-- **License**: `yoho_v0_4.onnx` / `yoho_v0_3.onnx` are strictly **Research / Non-Commercial Only** (FreiHAND, Zimmermann et al., *ICCV 2019*). `hand_landmarker.task` and `efficientdet_lite0.tflite` are redistributed under the **Apache 2.0 License** (Google LLC).
+## Explicit Boundaries & License
+- **Simulation vs. Human EMG / Psychophysics**: Musculoskeletal `%MVC` is solved via quasi-static minimum-fatigue optimization (Crowninshield & Brand 1981) using population-average OpenSim MoBL-ARMS / MyoHand right-hand parameters (mirrored for left hands). It does not measure individual muscle cross-sectional area, tendon pathology, or dynamic co-contraction EMG.
+- **Monocular Contact-Force Ambiguity & Heavy Silhouettes**: Single-view 2D RGB cannot observe hidden contact force behind a device bezel or track pitch-black backlit silhouettes with no visible hand texture.
+- **Weights License**: Strictly **Research / Non-Commercial Only** due to training on FreiHAND and COCO-WholeBody. Source code is MIT; MyoHand anatomical tables & `timm` backbones are Apache 2.0.

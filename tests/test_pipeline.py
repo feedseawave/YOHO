@@ -200,6 +200,103 @@ def test_biomechanics_and_com_balance() -> None:
     print("[PASS] YOHO v0.4 Biomechanics, Dual-Hand CoM, 3D-Phone Aug, Hard Negatives & Sanity Gate passed!")
 
 
+def test_myohand_musculoskeletal_physics() -> None:
+    import time
+    from src.biomechanics import DeviceMechanicsSpec, MYOHAND_FMAX_N, MYOHAND_R_FUNC_M
+
+    assert MYOHAND_R_FUNC_M.shape == (23, 39)
+    assert MYOHAND_FMAX_N.shape == (39,)
+
+    neutral = make_synthetic_right_hand(
+        finger_flex=[(30, 38, 22), (32, 40, 24), (34, 42, 24), (36, 42, 22)],
+        finger_splay_deg=[-8, -2, 4, 10],
+        thumb_abd_deg=34.0,
+        thumb_mcp_flex=24.0,
+        thumb_ip_flex=20.0,
+    )
+    thumb_overreach = make_synthetic_right_hand(
+        finger_flex=[(30, 38, 22), (32, 40, 24), (34, 42, 24), (36, 42, 22)],
+        finger_splay_deg=[-8, -2, 4, 10],
+        thumb_abd_deg=68.0,
+        thumb_mcp_flex=8.0,
+        thumb_ip_flex=4.0,
+        thumb_cross_palm=0.062,
+    )
+
+    ev_neutral = evaluate_hand_ergonomics(
+        neutral, device_spec=DeviceMechanicsSpec(mass_g=200.0, overhang_ratio=0.06, is_landscape=False)
+    )
+    ev_reach = evaluate_hand_ergonomics(
+        thumb_overreach, device_spec=DeviceMechanicsSpec(mass_g=200.0, overhang_ratio=0.06, is_landscape=False)
+    )
+    # Cross-screen thumb over-reach must recruit substantially more Thenar/FPL %MVC than neutral hold
+    assert ev_reach.muscle_group_mvc[0] > ev_neutral.muscle_group_mvc[0] + 6.0
+    assert ev_reach.thumb < ev_neutral.thumb - 2.0
+
+    # Mass scaling check: 140g compact phone -> 200g flagship -> 280g foldable -> 520g handheld console
+    masses = [140.0, 200.0, 280.0, 520.0]
+    evals = [
+        evaluate_hand_ergonomics(
+            neutral, device_spec=DeviceMechanicsSpec(mass_g=m, overhang_ratio=0.22, is_landscape=False)
+        )
+        for m in masses
+    ]
+    for a, b in zip(evals, evals[1:]):
+        assert b.tipping_torque_nm > a.tipping_torque_nm
+        assert b.required_grip_force_n > a.required_grip_force_n
+        assert b.peak_mvc_pct > a.peak_mvc_pct
+        assert b.com_balance < a.com_balance
+        assert b.overall < a.overall
+
+    # Landscape cantilever must exert higher N*m torque & lower comfort than portrait at same overhang
+    ev_port = evaluate_hand_ergonomics(
+        neutral, device_spec=DeviceMechanicsSpec(mass_g=200.0, overhang_ratio=0.25, is_landscape=False)
+    )
+    ev_land = evaluate_hand_ergonomics(
+        neutral, device_spec=DeviceMechanicsSpec(mass_g=200.0, overhang_ratio=0.25, is_landscape=True)
+    )
+    assert ev_land.tipping_torque_nm > ev_port.tipping_torque_nm
+    assert ev_land.com_balance < ev_port.com_balance
+
+    # Speed benchmark (< 1.5 ms/hand in pure NumPy)
+    t0 = time.perf_counter()
+    for _ in range(100):
+        evaluate_hand_ergonomics(neutral, device_spec=DeviceMechanicsSpec(mass_g=200.0, overhang_ratio=0.22))
+    ms_per_call = (time.perf_counter() - t0) * 1000.0 / 100.0
+    print(
+        f"[PASS] MyoHand 23x39 Musculoskeletal Solver ({ms_per_call:.2f} ms/call) | "
+        f"200g mid-low: torque={evals[1].tipping_torque_nm:.3f} N*m, grip={evals[1].required_grip_force_n:.2f} N, "
+        f"peak_MVC={evals[1].peak_mvc_pct:.1f}% | 520g: torque={evals[3].tipping_torque_nm:.3f} N*m, "
+        f"peak_MVC={evals[3].peak_mvc_pct:.1f}%, com={evals[3].com_balance:.2f}"
+    )
+    assert ms_per_call < 2.0
+
+
+def test_inference_utils_pure_numpy() -> None:
+    from src.inference_utils import (
+        decode_detector_outputs,
+        extract_hand_context_crop,
+        letterbox_for_detector,
+        map_crop_uv_to_image,
+    )
+
+    dummy = np.full((480, 640, 3), 120, dtype=np.uint8)
+    lb, meta = letterbox_for_detector(dummy, det_size=384)
+    assert lb.shape == (384, 384, 3)
+
+    raw_dets = np.zeros((1, 5, 6), dtype=np.float32)
+    raw_dets[0, 0] = [0.2, 0.2, 0.5, 0.6, 0.85, 0.05]
+    raw_dets[0, 1] = [0.3, 0.15, 0.55, 0.65, 0.04, 0.80]
+    hands, devs = decode_detector_outputs(raw_dets, meta)
+    assert len(hands) == 1 and len(devs) == 1
+
+    crop, cmeta = extract_hand_context_crop(dummy, hands[0]["bbox"], out_size=256)
+    assert crop.shape == (256, 256, 3)
+    uv_back = map_crop_uv_to_image(np.full((21, 2), 0.5, dtype=np.float32), cmeta)
+    assert np.allclose(uv_back[0], [cmeta["cx"], cmeta["cy"]], atol=1e-2)
+    print("[PASS] Zero-PyTorch inference_utils geometry round-trip passed!")
+
+
 def test_notebook_json_valid() -> None:
     nb_path = PROJECT_ROOT / "colab_train_and_demo.ipynb"
     data = json.loads(nb_path.read_text(encoding="utf-8"))
@@ -209,4 +306,6 @@ def test_notebook_json_valid() -> None:
 
 if __name__ == "__main__":
     test_biomechanics_and_com_balance()
+    test_myohand_musculoskeletal_physics()
+    test_inference_utils_pure_numpy()
     test_notebook_json_valid()

@@ -1,22 +1,26 @@
-"""Build a single self-contained Google Colab notebook embedding all src/*.py files.
+"""Build a single self-contained pure-English Google Colab notebook for YOHO v1.0.
 
-When run on Google Colab, this notebook writes all `src/` modules into `/content/YOHO`,
-downloads FreiHAND_pub_v2.zip (3.7 GB), trains the 9.12M ConvNeXt-Pico Spatial FPN + DSNT
-YOHO v0.4 model for 20 epochs, evaluates on the unseen test split, exports a single-file
-FP32 ONNX (~35.4 MB, ~11 ms on CPU without PyTorch), and optionally launches the Gradio UI.
+When run on Google Colab, this notebook writes all v1.0 `src/` and `scripts/` modules
+into `/content/YOHO`, downloads FreiHAND + COCO 2017 + COCO-WholeBody v1.0, computes
+23-DoF x 39-Muscle MyoHand static-equilibrium labels and offline 3D distillation crops,
+trains both Stage-1 (`yoho_det.onnx`, 4.58M) and Stage-2 (`yoho_biomech.onnx`, 10.76M
+ConvNeXt-Pico + 64x64 FPN + 512-bin SimCC) models, exports single-file FP32 ONNX weights
+with zero MediaPipe runtime dependencies, and optionally launches the Gradio UI.
 """
 
 from __future__ import annotations
 
 import json
-import shutil
 from pathlib import Path
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-SRC_FILES = [
+EMBED_FILES = [
     "src/__init__.py",
+    "src/biomechanics.py",
     "src/ergonomics.py",
+    "src/inference_utils.py",
+    "src/detector.py",
     "src/phone_aug.py",
     "src/dataset.py",
     "src/model.py",
@@ -24,14 +28,16 @@ SRC_FILES = [
     "src/export_onnx.py",
     "src/calibrate.py",
     "src/app.py",
+    "scripts/h100_train_v1.py",
 ]
 
 
 def _md_cell(text: str) -> dict:
+    lines = text.splitlines()
     return {
         "cell_type": "markdown",
         "metadata": {},
-        "source": [line + "\n" for line in text.splitlines()[:-1]] + ([text.splitlines()[-1]] if text.splitlines() else []),
+        "source": [line + "\n" for line in lines[:-1]] + ([lines[-1]] if lines else []),
     }
 
 
@@ -49,10 +55,11 @@ def _code_cell(code: str) -> dict:
 def build_notebook() -> Path:
     cells = [
         _md_cell(
-            """# YOHO (You Only Hold Once) v0.4 — Single & Dual-Hand Grasp Ergonomics Evaluator
+            """# YOHO (You Only Hold Once) v1.0 — Pure-ONNX Musculoskeletal Grasp Ergonomics
 
-- **Architecture**: `convnext_pico.d1_in1k` + Spatial FPN (`14x14` + `7x7`) + translation-equivariant **DSNT 2D Heatmap Soft-Argmax** + joint-attention pooling + native **`hand_presence` refusal head** (**9.12M parameters**), exported as a single self-contained **FP32 ONNX (~35.4 MB)** that runs in **~11 ms/hand on standard CPUs** without PyTorch.
-- **Self-Contained Notebook**: Running the cells below writes all `src/` modules into `/content/YOHO`, downloads `FreiHAND_pub_v2.zip` (3.7 GB), precomputes 0–10 biomechanical labels, trains YOHO v0.4 for 20 epochs with 3D-perspective bright/dark smartphone occlusion, sharp real-photo hard negatives, and CoM torque balance, evaluates on the unseen test split, and exports `yoho_v0_4.onnx`."""
+- **100% MediaPipe-Free Pure-ONNX Runtime**: Trains two self-contained ONNX models — **Stage-1 `yoho_det.onnx`** (`4.58M` MobileNetV3-Large + BiFPN/PANet QFL+GIoU hand & device detector) and **Stage-2 `yoho_biomech.onnx`** (`10.76M` ConvNeXt-Pico + `64x64` FPN + `512`-bin SimCC sub-pixel 2D/3D pose & musculoskeletal load network).
+- **23-DoF x 39-Muscle MyoHand Biomechanics**: Uses exact anatomical force & moment-arm tables from `MyoSuite / myo_sim` (OpenSim MoBL-ARMS, Apache 2.0) to solve Crowninshield-Brand minimum-fatigue `%MVC` muscle recruitment and Newtonian tipping torque (`N*m`).
+- **Self-Contained Workflow**: Running the cells below writes all v1.0 modules into `/content/YOHO`, prepares FreiHAND + COCO-WholeBody, runs offline distillation and two-stage training, exports both FP32 ONNX models, and optionally launches the Gradio UI."""
         ),
         _code_cell(
             """# 1. Check GPU environment and initialize working directory
@@ -63,125 +70,83 @@ from pathlib import Path
 
 WORK_DIR = Path('/content/YOHO')
 (WORK_DIR / 'src').mkdir(parents=True, exist_ok=True)
+(WORK_DIR / 'scripts').mkdir(parents=True, exist_ok=True)
 os.chdir(WORK_DIR)
 print('Work dir:', os.getcwd())"""
         ),
         _code_cell(
-            """# 2. Install dependencies (Colab pre-installs PyTorch + CUDA; onnxscript enables single-file ONNX export)
-!pip install -q timm onnx onnxscript onnxruntime gradio opencv-python-headless scipy scikit-learn pandas matplotlib tqdm"""
+            """# 2. Install dependencies (mediapipe is installed ONLY for offline training-time 3D teacher distillation)
+!apt-get -qq update && apt-get -qq install -y aria2 unzip
+!pip install -q timm onnx onnxscript onnxruntime gradio opencv-python-headless scipy scikit-learn pandas matplotlib tqdm gdown mediapipe"""
         ),
     ]
 
-    # Embed each src/*.py cleanly via %%writefile
-    for rel_path in SRC_FILES:
+    for rel_path in EMBED_FILES:
         content = (PROJECT_ROOT / rel_path).read_text(encoding="utf-8")
         cells.append(_code_cell(f"%%writefile {rel_path}\n{content}"))
 
     cells.extend([
         _code_cell(
-            """# 3. Download and extract FreiHAND_pub_v2.zip (3.7 GB) to Colab local SSD
-from pathlib import Path
-
-DATA_DIR = Path('/content/data/freihand')
-DATA_DIR.mkdir(parents=True, exist_ok=True)
-
-if not (DATA_DIR / 'training_xyz.json').exists():
-    !wget -c https://lmb.informatik.uni-freiburg.de/data/freihand/FreiHAND_pub_v2.zip -O /content/FreiHAND_pub_v2.zip
-    !unzip -q /content/FreiHAND_pub_v2.zip -d /content/data/freihand
-    !rm -f /content/FreiHAND_pub_v2.zip
-    print('FreiHAND downloaded and extracted successfully.')
-else:
-    print('FreiHAND already prepared; skipping download.')
-
-!ls -lh /content/data/freihand | head -n 12"""
-        ),
-        _code_cell(
-            """# 4. Precompute 0-10 heuristic biomechanical proxy labels & visualize score distribution
-import cv2
+            """# 3. Quick option: verify the 23-DoF x 39-Muscle MyoHand solver & Newtonian mass scaling
 import numpy as np
-import matplotlib.pyplot as plt
-from src.dataset import build_or_load_ergonomics_cache
+from src.biomechanics import DeviceMechanicsSpec, evaluate_hand_ergonomics
 
-cache = build_or_load_ergonomics_cache('/content/data/freihand')
-scores = cache['scores'][:, 0]
+# Synthetic neutral open-hand 3D probe (right hand, meters)
+pts = np.array([
+    [0.000, 0.000, 0.000],
+    [-0.028, 0.022, 0.014], [-0.044, 0.048, 0.020], [-0.052, 0.072, 0.024], [-0.056, 0.095, 0.026],
+    [-0.024, 0.088, 0.004], [-0.026, 0.126, 0.008], [-0.026, 0.151, 0.012], [-0.026, 0.172, 0.016],
+    [0.000, 0.092, 0.000], [0.000, 0.134, 0.005], [0.000, 0.161, 0.010], [0.000, 0.183, 0.015],
+    [0.022, 0.086, 0.003], [0.024, 0.125, 0.008], [0.024, 0.150, 0.013], [0.024, 0.171, 0.017],
+    [0.042, 0.076, 0.007], [0.046, 0.107, 0.012], [0.048, 0.126, 0.016], [0.049, 0.143, 0.020],
+], dtype=np.float32)
 
-plt.figure(figsize=(7, 3.2))
-plt.hist(scores, bins=30, color='#2563eb', alpha=0.85, edgecolor='white')
-plt.title(f'FreiHAND 0-10 Comfort Distribution (mean={scores.mean():.2f}, std={scores.std():.2f})')
-plt.xlabel('Overall Comfort Score (0 - 10)')
-plt.ylabel('Unique Poses')
-plt.grid(alpha=0.3)
-plt.show()
-
-order = np.argsort(scores)
-show_ids = list(order[:4]) + list(order[-4:])
-fig, axes = plt.subplots(2, 4, figsize=(12, 6))
-for ax, pid in zip(axes.flat, show_ids):
-    img = cv2.cvtColor(cv2.imread(f'/content/data/freihand/training/rgb/{pid:08d}.jpg'), cv2.COLOR_BGR2RGB)
-    ax.imshow(img)
-    ax.set_title(f'ID {pid} | {scores[pid]:.1f}/10', fontsize=10)
-    ax.axis('off')
-plt.suptitle('Top: Low Comfort (High Strain)  |  Bottom: High Comfort (Neutral)', fontsize=12)
-plt.tight_layout()
-plt.show()"""
+for mass_g in (140.0, 200.0, 350.0, 520.0):
+    ev = evaluate_hand_ergonomics(
+        pts, handedness='right',
+        device_spec=DeviceMechanicsSpec(mass_g=mass_g, overhang_ratio=0.22, width_ratio=0.95),
+    )
+    print(f'Mass {mass_g:5.1f}g -> Overall={ev.overall:.2f}/10 | CoM={ev.com_balance:.2f} | '
+          f'Torque={ev.tipping_torque_nm:.4f} N*m | Clamp={ev.required_grip_force_n:.2f} N | Peak={ev.peak_mvc_pct:.1f}% MVC')"""
         ),
         _code_cell(
-            """# 5. Train YOHO v0.4 on GPU (9.12M params, Spatial FPN + DSNT, 65% 3D-perspective phone aug, 14% hard negatives, 20 epochs)
-OUTPUT_DIR = '/content/YOHO/outputs/yoho_v0_4'
+            """# 4. Full YOHO v1.0 Dataset Prep + Offline 3D/MyoHand Distillation + Stage 1 & Stage 2 Training + ONNX Export
+# Adjust batch sizes & epochs for your Colab GPU (T4: bs=96, L4/A100: bs=128-192, H100: bs=192-256).
+OUTPUT_DIR = '/content/yoho_v1_out'
 
-!python -m src.train \\
-    --data-root /content/data/freihand \\
+!python -u scripts/h100_train_v1.py \\
+    --data-root /content/data \\
     --output-dir {OUTPUT_DIR} \\
-    --backbone convnext_pico.d1_in1k \\
-    --head-dim 128 \\
-    --epochs 20 \\
-    --batch-size 128 \\
-    --lr 4.5e-4 \\
-    --weight-decay 2e-2 \\
-    --dropout 0.18 \\
-    --num-bg-versions 3 \\
-    --phone-prob 0.65 \\
-    --neg-prob 0.14 \\
-    --num-workers 4"""
+    --det-epochs 14 \\
+    --det-batch-size 96 \\
+    --biomech-epochs 16 \\
+    --biomech-batch-size 96 \\
+    --max-wild-crops 48000 \\
+    --freihand-bg-versions 3 \\
+    --stage all"""
         ),
         _code_cell(
-            """# 6. Inspect training curves, evaluate on unseen test split, and export single-file FP32 ONNX (yoho_v0_4.onnx)
-import json, torch
+            """# 5. Inspect summary metrics across FreiHAND Unseen Test, COCO-WholeBody Wild Val, and Stage-1 Detector Val
+import json
 from pathlib import Path
-from torch.utils.data import DataLoader
-from IPython.display import Image as IPImage, display
-from src.dataset import FreiHANDErgonomicsDataset
-from src.model import GraspErgonomicsLoss, GraspErgonomicsNet
-from src.train import evaluate
 
-with open(f'{OUTPUT_DIR}/history.json') as f:
-    hist = json.load(f)
-best = min(hist, key=lambda r: r['overall_mae'])
-print('Best Val Epoch Summary:', json.dumps(best, indent=2))
-display(IPImage(filename=f'{OUTPUT_DIR}/training_curves.png'))
-
-device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-ckpt = torch.load(f'{OUTPUT_DIR}/best_model.pt', map_location=device, weights_only=False)
-m = GraspErgonomicsNet(ckpt.get('backbone_name', 'convnext_pico.d1_in1k'), pretrained=False, head_dim=int(ckpt.get('head_dim', 128)), num_scores=int(ckpt.get('num_scores', 6))).to(device)
-m.load_state_dict(ckpt['model_state_dict'])
-test_loader = DataLoader(FreiHANDErgonomicsDataset('/content/data/freihand', split='test', bg_versions=(0,), eval_phone_prob=0.55, eval_neg_prob=0.12), batch_size=128, shuffle=False, num_workers=4, pin_memory=True)
-tm = evaluate(m, test_loader, GraspErgonomicsLoss().to(device), device, use_amp=(device.type == 'cuda'))
-tm_rounded = {k: round(v, 4) for k, v in tm.items()}
-Path(f'{OUTPUT_DIR}/test_metrics.json').write_text(json.dumps(tm_rounded, indent=2))
-print('[YOHO v0.4 UNSEEN TEST]', json.dumps(tm_rounded, indent=2))
-
-!python -m src.export_onnx \\
-    --checkpoint {OUTPUT_DIR}/best_model.pt \\
-    --output {OUTPUT_DIR}/yoho_v0_4.onnx"""
+metrics_p = Path('/content/yoho_v1_out/metrics_v1.json')
+if metrics_p.exists():
+    print(json.dumps(json.loads(metrics_p.read_text()), indent=2))
+!ls -lh /content/yoho_v1_out/*.onnx"""
         ),
         _code_cell(
-            """# 7. Launch interactive Gradio demo (or uncomment below to directly download yoho_v0_4.onnx)
+            """# 6. Launch the 100% MediaPipe-free Gradio UI (or download both ONNX files)
 # from google.colab import files
-# files.download(f'{OUTPUT_DIR}/yoho_v0_4.onnx')
+# files.download('/content/yoho_v1_out/yoho_det.onnx')
+# files.download('/content/yoho_v1_out/yoho_biomech.onnx')
 
 from src.app import GraspErgonomicsPredictor, build_gradio_demo
 
-predictor = GraspErgonomicsPredictor(f'{OUTPUT_DIR}/yoho_v0_4.onnx')
+predictor = GraspErgonomicsPredictor(
+    checkpoint_path='/content/yoho_v1_out/yoho_biomech.onnx',
+    det_checkpoint_path='/content/yoho_v1_out/yoho_det.onnx',
+)
 demo = build_gradio_demo(predictor)
 demo.launch(share=True, debug=False)"""
         ),
@@ -191,7 +156,7 @@ demo.launch(share=True, debug=False)"""
         "cells": cells,
         "metadata": {
             "accelerator": "GPU",
-            "colab": {"gpuType": "L4", "provenance": []},
+            "colab": {"gpuType": "T4", "provenance": []},
             "kernelspec": {"display_name": "Python 3", "name": "python3"},
             "language_info": {"name": "python"},
         },
@@ -201,7 +166,7 @@ demo.launch(share=True, debug=False)"""
 
     out_path = PROJECT_ROOT / "colab_train_and_demo.ipynb"
     out_path.write_text(json.dumps(nb, indent=1, ensure_ascii=False), encoding="utf-8")
-    print(f"[Build] Wrote self-contained notebook ({len(cells)} cells) -> {out_path}")
+    print(f"[Build] Wrote pure-English v1.0 notebook ({len(cells)} cells) -> {out_path}")
     return out_path
 
 

@@ -3,24 +3,23 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>YOHO — Handheld Grasp Ergonomics</title>
-  <meta name="description" content="Evaluate single and dual-hand handheld grasp comfort (0-10), physical CoM lever arm, and 21/42-joint strain locally in your browser." />
-  <link rel="stylesheet" href="style.css" />
+  <title>YOHO — Musculoskeletal Grasp Mechanics</title>
+  <meta name="description" content="100% Pure-ONNX client-side 39-muscle MyoHand %MVC recruitment, Newtonian tipping torque (N·m), Rohmert endurance, and live mass-discomfort threshold sweep in your browser." />
+  <link rel="stylesheet" href="style.css?v=1.0.3" />
   <script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.21.0/dist/ort.min.js"></script>
 </head>
 <body>
-  <!-- Hidden file inputs shared across landing & workspace states -->
   <input id="fileInput" type="file" accept="image/*" hidden />
   <input id="cameraInput" type="file" accept="image/*" capture="environment" hidden />
 
   <div class="page" id="pageRoot">
-    <!-- ========== LANDING STATE (minimal, centered, respects HF Space header) ========== -->
+    <!-- ========== LANDING STATE ========== -->
     <main class="landing" id="landingView">
       <div class="landing-head">
-        <p class="eyebrow">HANDHELD ERGONOMICS &middot; ONNX &amp; WASM</p>
+        <p class="eyebrow">PURE ONNX &middot; MYOHAND 39-MUSCLE EQUILIBRIUM &middot; ZERO MEDIAPIPE</p>
         <h1 class="wordmark">YOHO <span class="wordmark-sub">You Only Hold Once</span></h1>
         <p class="lead">
-          Score single- or two-hand grasp comfort (0&ndash;10), inspect joint load, and measure device center-of-mass torque from one photo.
+          Solve 39-muscle <code>%MVC</code> recruitment, Newtonian tipping torque (<code>N&middot;m</code>), and the exact device weight (<code>g</code>) where static hold triggers discomfort &mdash; locally from one photo.
         </p>
       </div>
 
@@ -35,19 +34,19 @@
           <p class="drop-meta">
             Paste with <kbd>Ctrl+V</kbd> &middot;
             <button type="button" class="inline-link" id="landingCameraBtn">use camera</button> &middot;
-            1 or 2 hands
+            1 or 2 hands &middot; pure ONNX WASM
           </p>
         </div>
         <div class="drop-loading-cover hidden" id="landingEvalCover">
           <span class="spinner" aria-hidden="true"></span>
-          <span>Analyzing grasp&hellip;</span>
+          <span>Solving SimCC pose &amp; MyoHand 39-muscle equilibrium&hellip;</span>
         </div>
       </div>
 
       <div class="landing-status" id="landingStatus" aria-live="polite">
         <div class="status-line">
           <span class="status-dot loading" id="statusDot"></span>
-          <span id="statusText">Loading models (cached after first visit)&hellip;</span>
+          <span id="statusText">Loading pure-ONNX models (cached after first visit)&hellip;</span>
         </div>
         <div class="hairline-track" id="progressTrack">
           <div class="hairline-fill" id="progressFill"></div>
@@ -60,7 +59,7 @@
       </div>
     </main>
 
-    <!-- ========== RESULT WORKSPACE (precision 2-column lab view) ========== -->
+    <!-- ========== RESULT WORKSPACE ========== -->
     <main class="workspace hidden" id="workspaceView">
       <div class="ws-toolbar">
         <div class="ws-toolbar-left">
@@ -69,7 +68,7 @@
             <span>New photo</span>
           </button>
           <span class="ws-sep" aria-hidden="true"></span>
-          <span class="ws-brand">YOHO <span class="ws-ver">v0.4</span></span>
+          <span class="ws-brand">YOHO <span class="ws-ver">v1.0 &middot; Pure ONNX Biomechanics</span></span>
         </div>
         <div class="ws-toolbar-right">
           <button type="button" class="tool-btn" id="compareBtn" title="Hold to view original un-annotated photo">
@@ -88,7 +87,7 @@
       </div>
 
       <div class="ws-grid">
-        <!-- Left: Photo Stage -->
+        <!-- Left: Photo Stage + Live Mass Discomfort Threshold Bar -->
         <section class="stage-col">
           <div class="stage-frame" id="wsDropZone">
             <canvas id="overlayCanvas"></canvas>
@@ -103,13 +102,47 @@
               <i class="sw sw-com"></i>CoM
             </span>
           </div>
+
+          <!-- Interactive Mass Discomfort Threshold Sweep Bar & CoM Control (60 FPS MyoHand QP!) -->
+          <div class="phys-controls" id="physControls">
+            <div class="phys-ctrl phys-ctrl-wide">
+              <div class="phys-ctrl-head">
+                <label for="massSlider">Device mass &mdash; drag to find discomfort onset</label>
+                <span class="phys-val mass-badge" id="massVal">200 g</span>
+              </div>
+              <div class="mass-slider-wrap">
+                <div class="mass-zone-track" id="massZoneTrack"></div>
+                <input type="range" id="massSlider" class="mass-range" min="60" max="650" step="5" value="200" />
+              </div>
+              <div class="mass-budget-row" id="massBudgetRow">
+                <span>60 g</span>
+                <span class="mass-budget-summary" id="massBudgetSummary">Sweeping mass tolerance&hellip;</span>
+                <span>650 g</span>
+              </div>
+              <div class="mass-presets" id="massPresets">
+                <button type="button" class="preset-chip" data-mass="140">140 g Compact</button>
+                <button type="button" class="preset-chip" data-mass="200">200 g Phone</button>
+                <button type="button" class="preset-chip" data-mass="240">240 g Pro Max</button>
+                <button type="button" class="preset-chip" data-mass="450">450 g Handheld</button>
+              </div>
+            </div>
+
+            <div class="phys-ctrl phys-ctrl-wide phys-ctrl-divider">
+              <div class="phys-ctrl-head">
+                <label for="comSlider">Hardware CoM shift (camera bump / battery offset)</label>
+                <span class="phys-val" id="comVal">0% (uniform)</span>
+              </div>
+              <input type="range" id="comSlider" min="-22" max="22" step="1" value="0" />
+            </div>
+          </div>
+
           <div class="ws-examples-wrap">
             <span class="ws-examples-label">Examples</span>
             <div class="ws-examples-row" id="wsExamples"></div>
           </div>
         </section>
 
-        <!-- Right: Precision Report -->
+        <!-- Right: Mechanics-Native Musculoskeletal Report -->
         <aside class="report-col">
           <!-- Refusal State -->
           <div class="panel refusal-box hidden" id="refusalPanel">
@@ -121,20 +154,18 @@
             <p class="refusal-hint">Upload a photo showing one or both hands clearly holding a smartphone, controller, mouse, or handheld tool.</p>
           </div>
 
-          <!-- Score State -->
+          <!-- Biomechanics Report State -->
           <div class="panel" id="scorePanel">
-            <div class="occ-banner hidden" id="occNotice">
-              <strong>Occluded grasp estimate:</strong> A device was detected, but the supporting hand is too occluded for reliable 2D landmarks. The skeleton is intentionally hidden; the score below is estimated visually.
-            </div>
-
             <div class="score-header">
+              <span class="hero-kicker">PEAK MUSCLE RECRUITMENT (MYOHAND 39-MUSCLE QP)</span>
               <div class="score-big-row">
-                <span class="score-num" id="overallScore">--</span>
-                <span class="score-outof">/ 10</span>
-                <span class="level-tag" id="comfortLevel">Evaluating</span>
+                <span class="score-num" id="peakHeroNum">--</span>
+                <span class="score-outof">% MVC</span>
+                <span class="level-tag" id="riskBadge">Evaluating</span>
               </div>
-              <div class="score-meter-track">
+              <div class="score-meter-track mvc-hero-track" title="Dashed marker = 15% MVC Rohmert sustained-hold threshold">
                 <div class="score-meter-fill" id="scoreMeterFill"></div>
+                <span class="rohmert-tick" style="left: 25%;" title="15% MVC Rohmert sustained limit (scale 0-60% MVC)"></span>
               </div>
               <div class="meta-row">
                 <span id="handCountPill">&mdash;</span>
@@ -145,20 +176,54 @@
               </div>
             </div>
 
-            <div class="block">
-              <h2 class="block-title">Biomechanical dimensions</h2>
-              <div class="subscores" id="subscoresList"></div>
+            <!-- Multi-Factor Objective Discomfort Risk Alert -->
+            <div class="risk-banner safe" id="riskBanner">
+              <div class="risk-banner-head" id="riskHeadline">Within sustained-hold envelope</div>
+              <ul class="risk-triggers hidden" id="riskTriggers"></ul>
             </div>
 
+            <!-- Newtonian Rigid-Body Mechanics (SI Units) -->
+            <div class="block">
+              <h2 class="block-title">Newtonian mechanics &amp; Rohmert endurance</h2>
+              <div class="mech-grid">
+                <div class="mech-cell">
+                  <span class="mech-k">Tipping torque</span>
+                  <span class="mech-v" id="torqueVal">0.000 N&middot;m</span>
+                </div>
+                <div class="mech-cell">
+                  <span class="mech-k">CoM lever arm</span>
+                  <span class="mech-v" id="leverVal">0.0 mm</span>
+                </div>
+                <div class="mech-cell">
+                  <span class="mech-k">Anti-slip clamp</span>
+                  <span class="mech-v" id="clampVal">0.0 N</span>
+                </div>
+                <div class="mech-cell">
+                  <span class="mech-k">Sustained hold (Rohmert)</span>
+                  <span class="mech-v" id="enduranceVal">&gt;15 min</span>
+                </div>
+              </div>
+            </div>
+
+            <!-- 6 Anatomical MyoHand Muscle Groups (%MVC) -->
+            <div class="block">
+              <div class="block-title-row">
+                <h2 class="block-title">MyoHand muscle groups (%MVC)</h2>
+                <span class="rohmert-legend">dashed = 15% MVC limit</span>
+              </div>
+              <div class="subscores" id="mvcList"></div>
+            </div>
+
+            <!-- Dual-Hand Pure Physical Comparison Table -->
             <div class="block hidden" id="dualTableWrap">
-              <h2 class="block-title">Dual-hand breakdown</h2>
+              <h2 class="block-title">Dual-hand muscle &amp; torque breakdown</h2>
               <table class="data-table">
                 <thead>
                   <tr>
-                    <th>Metric</th>
+                    <th>Physical Metric</th>
                     <th>Left</th>
                     <th>Right</th>
-                    <th>Combined</th>
+                    <th>Peak / Net</th>
                   </tr>
                 </thead>
                 <tbody id="dualTableBody"></tbody>
@@ -166,23 +231,23 @@
             </div>
 
             <div class="block">
-              <h2 class="block-title">Peak joint load</h2>
+              <h2 class="block-title">Peak joint kinematic load</h2>
               <div class="chips" id="strainChips"></div>
             </div>
 
             <div class="block">
-              <h2 class="block-title">Design notes</h2>
+              <h2 class="block-title">Biomechanics &amp; hardware notes</h2>
               <ul class="notes" id="adviceList"></ul>
             </div>
           </div>
 
           <details class="method-note">
-            <summary>How this score is computed &amp; model boundaries</summary>
+            <summary>Physics model, thresholds &amp; boundaries</summary>
             <p>
-              <strong>1. Hand landmarks:</strong> MediaPipe <code>HandLandmarker</code> (Apache 2.0, original &rarr; 30% padded pass) extracts 21- or 42-joint 2D coordinates.<br />
-              <strong>2. Device &amp; CoM:</strong> MediaPipe <code>EfficientDet-Lite0</code> (Apache 2.0) locates phones/remotes to approximate the center-of-mass lever arm from the 2D box center (uniform-mass assumption) and filter out non-hand scenes.<br />
-              <strong>3. Comfort scoring:</strong> <code>yoho_v0_4.onnx</code> (9.12M ConvNeXt-Pico FPN + DSNT, trained on FreiHAND) predicts 0&ndash;10 heuristic biomechanical proxy scores, joint strain, and device-gated occlusion checks.<br />
-              <em>Note:</em> Training scores are deterministic rule-based biomechanical proxy labels from FreiHAND 3D joint angles (not human subjective ratings; calibrate with lab data via <code>src/calibrate.py</code>). Single-view 2D photos cannot observe hidden fingertip contact force, actual device mass/asymmetry, or long-duration fatigue. The browser demo uses visual scoring + 2D device CoM (the Python app also blends sanity-gated 3D angles).
+              <strong>1. Pure-ONNX Detection (<code>yoho_det.onnx</code>):</strong> Self-trained 4.58M anchor-free BiFPN locates 0&ndash;2 hands and handheld devices while rejecting open-world non-hand scenes and standalone desk phones (zero MediaPipe or TFLite).<br />
+              <strong>2. Sub-Pixel SimCC &amp; 3D Pose (<code>yoho_biomech.onnx</code>):</strong> 10.76M ConvNeXt-Pico 64&times;64 FPN + 512-bin SimCC predicts 21/42-joint 2D coordinates, 3D palm-normalized pose, baseline postural <code>%MVC</code>, and a second open-world <code>hand_presence</code> check.<br />
+              <strong>3. MyoHand 39-Muscle Equilibrium &amp; Rohmert Endurance:</strong> Solves Crowninshield &amp; Brand (1981) minimum-fatigue quadratic muscle recruitment across the 23-DoF &times; 39-muscle <code>MyoHand</code> moment-arm &amp; isometric force tables (<code>myohub/myo_sim</code> Apache-2.0; OpenSim MoBL-ARMS, Holzbaur et al., 2005) against Newtonian gravitational torque <code>&tau; = m g d<sub>&perp;</sub></code>. Discomfort risk is flagged objectively when &ge;2 mechanical/physiological criteria exceed sustained limits (<code>15% MVC</code> Rohmert limit, <code>0.045 N&middot;m</code> torque, <code>5.0 N</code> clamp, or <code>58%</code> joint ROM load) or when any single factor reaches severe overload.<br />
+              <em>Boundaries:</em> Outputs are quasi-static biomechanical simulation estimates using population-average anatomical tables &mdash; not surface EMG recordings or subjective ratings. Single-view 2D photos assume an 85 mm reference palm length for metric scaling and cannot observe skin moisture, micro-slip, or individual hand strength.
             </p>
           </details>
         </aside>
@@ -190,17 +255,17 @@
     </main>
 
     <footer class="site-footer">
-      <span>Photos run 100% locally in your browser &mdash; never uploaded.</span>
+      <span>100% local Pure-ONNX WebAssembly &mdash; photos never leave your device.</span>
       <span class="footer-links">
         <a href="https://github.com/feedseawave/YOHO" target="_blank" rel="noopener">GitHub</a>
         &middot;
         <a href="https://huggingface.co/feedseawave/YOHO" target="_blank" rel="noopener">Model</a>
         &middot;
-        <span>MIT code &middot; FreiHAND weights (non-commercial) &middot; MediaPipe (Apache 2.0)</span>
+        <span>MIT code &middot; MyoHand tables (Apache 2.0) &middot; Research weights (FreiHAND / COCO-WholeBody)</span>
       </span>
     </footer>
   </div>
 
-  <script type="module" src="app.js"></script>
+  <script type="module" src="app.js?v=1.0.3"></script>
 </body>
 </html>

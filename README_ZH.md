@@ -1,89 +1,83 @@
 # YOHO — You Only Hold Once
 
-**轻量级单手 / 双手握持人因舒适度评估模型（0–10 分制 · 9.12M 参数 · 纯 CPU ~10.8 ms ONNX · 浏览器本地直跑）**
+**100% 纯 ONNX 肌肉骨骼握持人因评估器（彻底移除 MediaPipe · 23 自由度 × 39 肌肉 MyoHand 静力学求解 · 512-Bin SimCC · 支持本地 CPU 与浏览器 WASM 实时运行）**
 
 [![License: MIT Code](https://img.shields.io/badge/Code%20License-MIT-blue.svg)](LICENSE)
 [![Weights: Research Only](https://img.shields.io/badge/Weights-Research%20%2F%20Non--Commercial-orange.svg)](LICENSE)
-[![Live Browser Demo](https://img.shields.io/badge/%F0%9F%A4%97%20Live%20Demo-Browser%20WASM-blue.svg)](https://huggingface.co/spaces/feedseawave/YOHO)
+[![Live Browser Demo](https://img.shields.io/badge/%F0%9F%A4%97%20Live%20Demo-Pure--ONNX%20WASM-blue.svg)](https://huggingface.co/spaces/feedseawave/YOHO)
 [![Hugging Face Model](https://img.shields.io/badge/%F0%9F%A4%97%20Model-feedseawave%2FYOHO-yellow.svg)](https://huggingface.co/feedseawave/YOHO)
-[![Model Size](https://img.shields.io/badge/ONNX%20FP32-35.4%20MB%20(9.12M)-brightgreen.svg)](https://github.com/feedseawave/YOHO/releases/tag/v0.4.0)
-[![CPU Latency](https://img.shields.io/badge/CPU%20Inference-~10.8%20ms%20(No%20PyTorch)-success.svg)](#纯-cpu-快速运行免装-pytorch)
+[![Zero MediaPipe](https://img.shields.io/badge/Runtime-100%25%20Pure%20ONNX%20(Zero%20MediaPipe)-brightgreen.svg)](#系统架构100-纯-onnx零-mediapipe)
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/feedseawave/YOHO/blob/main/colab_train_and_demo.ipynb)
 
 [English](README.md) | **简体中文**
 
-![YOHO v0.4 展示图](assets/yoho_hero_showcase.jpg)
+![YOHO v1.0 Public CC0 Showcase](assets/showcase_grid_v1_0.jpg)
 
 ---
 
 ## 项目简介
 
-**YOHO（You Only Hold Once）** 是面向**人因工程与工业设计研究**的轻量级纯视觉（非大语言模型）多任务神经网络：仅需**一张普通实拍照片**，即可在**普通 CPU 上免装 PyTorch 毫秒级（~10.8 ms/手）**评估单手（21 关节）或双手（42 关节）握持手机、手柄、鼠标或手持设备时的舒适度，并自带**原生无手拒判机制**。
+**YOHO (You Only Hold Once) v1.0** 是一款面向 **人因工程（Human Factors & Ergonomics）、工业设计与硬件 UX 团队** 的纯视觉（非大模型）握持舒适度与肌肉骨骼负荷评估系统。仅需**单张 RGB 照片**，即可输出**单手（21 关节）或双手（42 关节）**的亚像素骨架、牛顿刚体倾覆力矩（`N·m`）、6 大手部解剖肌群的静力募集度（`%MVC`）及 0–10 人因舒适度评分，并具备严格的开放世界非手与独立放置手机拒识能力。
 
-> **免安装在线体验**：直接打开 [YOHO 浏览器在线 Demo](https://huggingface.co/spaces/feedseawave/YOHO)（基于 `onnxruntime-web` WebAssembly）。**所有图片 100% 在你的浏览器本地推理，绝不上传任何服务器。**
+> **免安装在线体验**：直接打开 [YOHO v1.0 浏览器在线 Demo](https://huggingface.co/spaces/feedseawave/YOHO) —— 完全基于 `onnxruntime-web`（WASM）与浏览器原生 MyoHand 39 肌肉求解器，**100% 本地运行，照片绝不上传服务器**。
 
-### YOHO v0.4 核心升级（务实、透明的 3 阶段混合架构）
-我们诚实承认数据与模型边界：单靠一个在 3.2 万张 FreiHAND 裸手 + 合成矩形上训练的 9M 小模型，无法同时在开放世界杂物拒判和野生像素级 2D 指节定位上打过百万级预训练检测器。因此 v0.4 采用**各司其职的 3 阶段混合流水线**，并将全部 3 个轻量权重统一托管在 Hugging Face 同仓库下（自动下载并写入本地缓存），真正做到**零配置开箱即用**：
+### YOHO v1.0 两大核心突破
 
-* **阶段 1 — 手部 2D 骨骼定位（`MediaPipe HandLandmarker`，7.5 MB，Apache 2.0）**：自动执行 `原图 → 30% 边缘补边` 两步检测（救回贴边特写），输出 **21 / 42 关节 2D 骨架**（Python 端融合模式同时提供带畸变门控的 3D 关节角度）；
-* **阶段 2 — 手机检测与 CoM 几何近似（`EfficientDet-Lite0`，4.6 MB，Apache 2.0）**：定位 `cell phone` / `remote` 边框，以 **2D 边框几何中心近似机身重心**（假设质量均匀分布，画面显示青色 `CoM ⊕` 准星与力臂连线），并实现**双阶段无手过滤**（没手也没手机 → 直接拒绝且不画骨架；在小规模本地测试中 10/10 无手图与 1 张独立真机均被拒判，但预训练检测器在极端边缘图上仍可能偶发误检/漏检）；
-* **阶段 3 — YOHO v0.4 神经网络人因评估器（`yoho_v0_4.onnx`，9.12M，35.37 MB，纯 CPU ~10.8 ms/手）**：相比 v0.3 升级为 **Spatial FPN（`14×14` + `7×7`）+ DSNT + 关节注意力池化**，引入 **3D 透视亮/暗屏 UI 手机合成**、**直搭边框大拇指门控修复**、**基于掩码提取的清晰真实无手背景负样本** 与 **双手双侧重心抵消**。遇到戴手套或极重遮挡导致手部关键点漏检的图时，仅在检测到手机且 `hand_presence ≥ 0.78` 时输出**重遮挡视觉评分估计（并主动隐藏 2D 骨架，避免绘制失真骨架）**；桌面单独放置的手机则拒判；
-* **零后端纯浏览器静态 Demo（`web_demo/`）**：纯 HTML/CSS/JS + `onnxruntime-web` + MediaPipe WASM + Cache API 缓存，打开链接即用、无需任何开关或命令行。
-
-### 0–10 分 5 维可解释生物力学拆解
-> **标签来源说明**：FreiHAND 原始数据集仅含 3D 手部关节坐标，不含舒适度标注。训练用的 0–10 分与 21 关节负荷均由 [src/ergonomics.py](src/ergonomics.py) 根据 3D 关节角度与合成手机几何位置计算得到，属于**启发式规则生物力学代理标签（并非真人主观打分）**。如需对齐具体人群的真实主观感受，请使用 `src/calibrate.py` 配合 30–100 张实验室主观评分进行小样本校准。
-1. **大拇指负荷（`thumb`）**：评估 TMC/MCP 外展、屈伸、反折与门控跨掌极限伸展；
-2. **四指关节姿势（`finger_posture`）**：评估四指偏离功能中立位及关节背伸风险；
-3. **指间展张与协同（`splay_synergy`）**：评估指间撑开张力与无名指/小指分离（捕捉“小指托底”代偿）；
-4. **掌弓构型（`grip_arch`）**：评估手掌包络支撑与对掌抓握构型；
-5. **重心平衡与防倾覆力矩（`com_balance`）**：评估竖屏头重脚轻、横屏单手侧抓悬臂力矩，以及双手对向托举的力矩抵消。
+1. **彻底干掉 MediaPipe 与 TFLite（100% 纯自研 ONNX 推理链路）**：
+   - **Stage 1 检测器（`yoho_det.onnx`，4.58M 参数 / 17.50 MB）**：自研 `MobileNetV3-Large + BiFPN/PANet` 无锚框 QFL+GIoU 检测器（`384×384`，桌面 CPU 约 `10 ms`），在 **97,750** 张多尺度样本（COCO-WholeBody + COCO 手持设备 + 3.2 万张真实非手负样本 + FreiHAND 3D 贴屏近景）上训练，开放世界负样本拒识率达 **`98.5%`**，干净拒绝牛角面包、咖啡杯、笔记本、书本及桌面孤立手机。
+   - **Stage 2 亚像素骨架与肌骨评估网络（`yoho_biomech.onnx`，10.76M 参数 / 41.17 MB）**：`ConvNeXt-Pico + 4 级 64×64 FPN + 512-Bin SimCC` 坐标分类与多任务肌骨网络（`256×256`），基于 **136,740** 样本/轮（FreiHAND 3D MyoHand + 48,000 张真实野外 COCO-WholeBody 手部裁剪 + 10,560 张野外真实负样本）离线蒸馏训练。彻底替代 v0.4 粗糙的 `14×14` DSNT 头，实现亚像素 21/42 关节骨架（FreiHAND 测试集 **`0.0164`** 2D MAE）、3D 姿态、6 肌群 `%MVC` 及二次 `hand_presence` 拒识把关（FreiHAND **`100%`**，COCO 野外 **`99.5%`**）。
+2. **真正的 23 自由度 × 39 肌肉 MyoHand 生物力学引擎（`src/biomechanics.py` & `web_demo/myohand_solver.js`）**：
+   - 摒弃 v0.4 启发式角度罚分，直接从 **MyoSuite / `myo_sim`（`myohand_r`，Apache 2.0，源自 OpenSim MoBL-ARMS）** 提取 23 自由度 × 39 块手腕/手部肌肉的真实峰值等长力 $F_{\max}$（`N`）、肌腱长度范围与有限差分力臂矩阵 $R(q) = -\partial l/\partial q$。
+   - 实时求解 **Crowninshield & Brand (1981)** 有界二次最小疲劳肌肉募集优化（Python NumPy 约 `1.5 ms`，浏览器 JS `< 0.3 ms`），结合 Hill 力-长度增益、关节囊被动恢复力矩与 FDP/EDC 肌腱协同，输出真实物理量纲：**倾覆力矩 $\tau = m g d_\perp$（`N·m`）、力臂（`mm`）、防滑夹持力（`N`）与 6 大肌群 `%MVC`**。
+   - **力学原生输出 + 可调节「克重不适阈值条（`60–650 g`）」**：不再强行把复杂生物力学压缩成未经主观标定的 `0–10` 舒适度总分，而是直接以物理与生理量纲为主视角输出 **峰值肌群募集度（`%MVC`）**、**6 大肌群 `%MVC`（标出 `15% MVC` Rohmert 静力耐力警戒线）**、**倾覆力矩（`N·m`）**、**防滑夹持力（`N`）** 与 **Rohmert 持续握持时长估算**；当多项力学指标同时超限时弹出客观「可能引起不适」警示，并在克重滑块上实时绘制 **绿（安全持续）→ 黄（中度负荷）→ 红（易发不适）** 三段阈值条，拖动克重或硬件质心偏移即可 60 FPS 直观看出手机重到多少克会引起不适。
 
 ---
 
-## 模型架构
+## 系统架构（100% 纯 ONNX · 零 MediaPipe）
 
 ```mermaid
 flowchart LR
-    A["单张 RGB 握持照片"] --> B["阶段 1: MediaPipe 手部检测 (原图 -> 30%补边)"]
-    A --> C["阶段 2: EfficientDet-Lite0 设备检测"]
-    B --> D{"0 / 1 / 2 手?"}
-    C --> D
-    D -->|"0 手且 0 设备"| R["拒判（不画骨架）"]
-    D -->|"0 手且有设备"| O["阶段 3: YOHO 重遮挡估计（隐藏骨架）"]
-    D -->|"1-2 手"| E["阶段 3: YOHO v0.4 ONNX (9.12M)"]
-    E --> F["0-10 舒适度 + 21 关节受压负荷"]
-    C -->|"2D 边框中心近似力臂 (65%)"| G["CoM 力矩 / 双手重心合并"]
+    A["单张 RGB 照片"] --> B["Stage 1: yoho_det.onnx (4.58M MobileNetV3 + BiFPN, 384x384)"]
+    B --> C{"检出有效手部?"}
+    C -->|"无手部（或仅桌面独立手机）"| R["干净拒识（零幻觉骨架）"]
+    C -->|"1-2 个手部上下文裁剪框"| D["Stage 2: yoho_biomech.onnx (10.76M ConvNeXt-Pico + 64x64 FPN + 512-Bin SimCC)"]
+    D --> E{"二次核验 hand_presence >= 0.48?"}
+    E -->|"否"| R
+    E -->|"是"| F["亚像素 21/42 关节 2D/3D 骨架 + 神经网络 %MVC 与评分"]
+    B -->|"设备框 + 用户设置克重(g)与质心偏移"| G["Stage 3: 牛顿力矩 & 23-DoF x 39-Muscle MyoHand QP 求解器"]
     F --> G
-    B -->|"MediaPipe 2D 21/42 关节骨架"| H["最终叠加图 + 青色 CoM 准星"]
-    G --> H
+    G --> H["峰值 %MVC + 6 肌群 %MVC + N·m/mm/N + 克重不适阈值条 + 骨架热力图"]
 ```
 
 ---
 
-## 基准测试（YOHO v0.4）
+## 核心评测指标（YOHO v1.0）
 
-基于 **FreiHAND** 连续 250-pose 防泄漏分块划分训练（20 epoch 基础训练 @ 78,180 样本/ep + 5 epoch 清晰真实无手背景热启动微调 @ 52,120 样本/ep）。在**更严苛的 v0.4 野生构图基准**（`±25°` 倾斜、`0.56–0.80×` 缩放、随机偏移、55% 3D 透视亮/暗屏手机遮挡、10–12% 负样本）上测试。**以下回归指标衡量的是模型对上述启发式代理公式的拟合度，而非与真人主观打分的相关性：**
+> **标签来源说明**：所有 0–10 舒适度标签与 `%MVC` 监督信号均由 3D 手部运动学、牛顿刚体力矩与 OpenSim/MyoHand 解剖参数通过确定性静力学求解器计算生成（`src/biomechanics.py`），**并非真实受试者主观打分或表面肌电（sEMG）实测值**。如需对齐实验室主观舒适度感受，请使用 `src/calibrate.py` 配合 30–100 条人工评分做 RidgeCV 小样本校准。
 
-| 指标 | 验证集（最佳，Epoch 25） | 未见测试集（Unseen Test） |
-| :--- | :---: | :---: |
-| **参数量** | **9.12M** | **9.12M** |
-| **单文件 FP32 ONNX 体积** | **35.37 MB** | **35.37 MB** |
-| **纯 CPU 推理耗时（`onnxruntime`，免 PyTorch）** | **~10.8 ms / 手** | **~10.8 ms / 手** |
-| **0–10 综合评分 MAE** | **0.674** | **0.676** |
-| **0–10 综合评分 RMSE** | **0.879** | **0.884** |
-| **重心倾覆力矩 MAE（`com_balance`）** | **0.594** | **0.590** |
-| **2D 关键点 MAE（归一化图幅）** | **0.0274** | **0.0268** |
-| **排序相关性（Spearman ρ）** | **0.840** | **0.833** |
-| **线性相关性（Pearson r）** | **0.844** | **0.841** |
-| **无手拒判准确率（域内构造负样本）** | **1.000** | **1.000** |
+| 评测集 | 指标 | YOHO v0.4（旧混合版） | **YOHO v1.0（纯 ONNX + MyoHand）** |
+| :--- | :--- | :---: | :---: |
+| **运行时外部依赖** | MediaPipe / TFLite / PyTorch | 依赖 MediaPipe + EfficientDet | **零外部模型（100% 纯 ONNX）** |
+| **模型体积** | 导出 FP32 ONNX | 35.4 MB + 12.1 MB MP | **17.5 MB (`det`) + 41.2 MB (`biomech`)** |
+| **桌面 CPU 延迟** | 端到端单手（`onnxruntime`） | ~45 ms（含 MediaPipe） | **~90–125 ms（100% 纯 ONNX）** |
+| **FreiHAND 未见测试集** | **0–10 综合舒适度 MAE** | 0.676 | **`0.561`** |
+| **FreiHAND 未见测试集** | **质心力矩平衡 MAE** | 0.590 | **`0.393`** |
+| **FreiHAND 未见测试集** | **6 肌群 MyoHand `%MVC` MAE** | N/A | **`5.83%`** |
+| **FreiHAND 未见测试集** | **2D 关键点 MAE（归一化）** | 0.0268（`14×14` DSNT） | **`0.0164`（`512`-bin SimCC）** |
+| **FreiHAND 未见测试集** | **Spearman ρ / Pearson r** | 0.833 / 0.841 | **`0.876` / `0.873`** |
+| **FreiHAND 未见测试集** | **手部存在判别准确率** | 1.000 | **`1.000`** |
+| **COCO-WholeBody 野外验证集** | **手部存在判别准确率（4,200 裁剪）** | N/A | **`0.995`** |
+| **COCO-WholeBody 野外验证集** | **512-Bin SimCC 2D MAE / `%MVC` MAE** | N/A | **`0.0389` / `9.57%`** |
+| **Stage-1 检测器验证集** | **开放世界非手负样本拒识率** | 依赖 MediaPipe | **`0.985`（自研）** |
+| **Stage-1 检测器验证集** | **设备召回率 / 手部召回率** | 依赖 EfficientDet | **`0.763` / `0.728`（自研）** |
+| **野外 CC0 实测抽检（28 张）** | **真实持机检出率** | — | **`27 / 28`（`96.4%`）** |
+| **纯非手负样本抽检（8 张）** | **干净拒识（牛角面包/桌面手机/杯子/笔记本）** | — | **`8 / 8`（`100%`）** |
 
-*注：无手拒判准确率仅基于域内 FreiHAND 衍生负样本测算，不代表开放世界 100% 准确率。v0.3（验证 MAE `0.579`）仅在居中构图、纯黑屏、无负样本的简单验证集上评测。配合 3 阶段流水线后，v0.4 在真实实拍上的定位可用性与无手过滤明显更稳健；目前尚未建立大规模真人主观评分野生测试集。*
-
-![YOHO v0.4 训练与验证曲线](assets/training_curves_v0_4.png)
+![YOHO v1.0 Training Curves](assets/training_curves_v1_0.png)
 
 ---
 
-## 纯 CPU 快速运行（免装 PyTorch）
+## 快速上手（纯 CPU，无需 PyTorch 与 MediaPipe）
 
 ```bash
 git clone https://github.com/feedseawave/YOHO.git
@@ -92,61 +86,20 @@ pip install -r requirements-cpu.txt
 python -m src.app
 ```
 
-首次运行 `python -m src.app` 会自动从 [GitHub Releases (`v0.4.0`)](https://github.com/feedseawave/YOHO/releases/tag/v0.4.0)（并自动兜底 [Hugging Face Hub](https://huggingface.co/feedseawave/YOHO)）下载 `models/yoho_v0_4.onnx`（35.37 MB），随后打开 `http://127.0.0.1:7860`。兼容 v0.4 与 v0.3 的 `.onnx` / `.pt` 权重：
+首次运行将自动从 [GitHub Releases (`v1.0.0`)](https://github.com/feedseawave/YOHO/releases/tag/v1.0.0)（或自动回退至 [Hugging Face Hub](https://huggingface.co/feedseawave/YOHO)）下载 `models/yoho_det.onnx`（17.5 MB）与 `models/yoho_biomech.onnx`（41.2 MB），并在浏览器打开 `http://127.0.0.1:7860`。
 
-```bash
-python -m src.app --checkpoint path/to/yoho_v0_4.onnx
-```
-
-### 本地启动纯浏览器静态 Demo
+### 本地运行纯浏览器 WASM 演示
 
 ```bash
 cd web_demo
 python -m http.server 8000
-# 浏览器打开 http://localhost:8000（自动从 HF Hub 拉取 yoho_v0_4.onnx 并写入本地缓存）
+# 浏览器打开 http://localhost:8000
 ```
 
 ---
 
-## 实验室小样本主观 0–10 分校准（可选）
+## 已知物理边界与开源协议
 
-```bash
-python -m src.calibrate \
-    --checkpoint models/yoho_v0_4.onnx \
-    --csv lab_ratings.csv \
-    --output lab_calibrator.json
-
-python -m src.app \
-    --checkpoint models/yoho_v0_4.onnx \
-    --calibrator lab_calibrator.json
-```
-
----
-
-## 一键复现训练
-
-点击顶部 **Open in Colab** 徽章打开自包含笔记本 `colab_train_and_demo.ipynb`，或在任意 GPU 环境执行：
-
-```bash
-git clone https://github.com/feedseawave/YOHO.git
-cd YOHO
-bash scripts/train_colab_v4.sh
-```
-
----
-
-## 已知边界与局限
-
-- **启发式代理标签（非真人主观打分）**：训练标签由人工编写的生物力学规则公式（`src/ergonomics.py`）计算，参考一般功能中立位人因常识，未经过大规模真人心理物理学实验拟合；绝对分数仅作可解释冷启动基线，建议通过 `src/calibrate.py` 校准。
-- **2D 均匀质量 CoM 近似**：阶段 2 以检测到的 2D 设备边框中心近似重心，假设机身质量均匀，未考虑摄像头模组/电池偏心与 3D 透视缩短。
-- **单模型边界与遮挡**：单独使用 `yoho_v0_4.onnx`（不接 MediaPipe）时，其 `14×14` 关键点头在野生倾斜/裁切图上较粗糙，且 `hand_presence` 不是开放世界场景分类器；正面竖屏重遮挡时，MediaPipe 估计的被挡四指可能略向可见侧压缩。
-- **单目接触力与静态快照**：单张 2D 照片无法观测指尖是否悬空、机身实际重量及长时累积疲劳。
-
----
-
-## 许可与致谢
-
-- **源代码**：采用 [MIT License](LICENSE) 开源。
-- **YOHO 预训练权重**（`yoho_v0_4.onnx`、`yoho_v0_3.onnx`）：基于 **FreiHAND**（Zimmermann et al., *ICCV 2019*）训练，仅限**科研与非商业用途**。
-- **第三方运行时模型与依赖**：Google MediaPipe `HandLandmarker`（`hand_landmarker.task`）与 `EfficientDet-Lite0`（`efficientdet_lite0.tflite`）均为**未修改原版**，遵循 **Apache 2.0 协议**分发；主干 `convnext_pico.d1_in1k` 来自 `timm`（Apache 2.0），浏览器端推理依赖 `onnxruntime-web`（MIT）。完整归属与 BibTeX 引用见 [LICENSE](LICENSE) 与 [README.md](README.md#license--citation)。
-- **展示示例图**：`assets/` 与 `web_demo/examples/` 内的所有示例图均来自 **CC0 / 公共领域** 公开摄影素材。
+- **准静态肌骨仿真边界**：`%MVC` 基于人群平均 OpenSim MoBL-ARMS / MyoHand 右手解剖参数（左手镜像）的准静态最小疲劳求解，并非个体表面肌电实测或主观心理量表。
+- **单目视觉遮挡与接触力不可观**：单张正面 2D 照片难以区分机身后方悬空 2–5 mm 的手指与轻触手指；极暗纯黑逆光剪影或高度重叠交错的双手可能触发拒识或合并为单手。
+- **开源协议**：代码采用 **MIT License**；MyoHand 解剖参数表（`myohub/myo_sim` / MoBL-ARMS）与 `timm` 骨干网络遵循 **Apache 2.0**；发布的预训练权重因基于 FreiHAND 与 COCO-WholeBody 训练，严格限 **科研 / 非商业用途**。

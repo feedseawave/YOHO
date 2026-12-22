@@ -20,7 +20,12 @@ from typing import Optional, Tuple
 import cv2
 import numpy as np
 
-from .ergonomics import combine_overall_comfort, compute_com_balance_score
+from .ergonomics import (
+    DeviceMechanicsSpec,
+    combine_overall_comfort,
+    compute_com_balance_score,
+    evaluate_hand_ergonomics,
+)
 
 
 def _draw_rounded_rect_mask(h: int, w: int, radius: int) -> np.ndarray:
@@ -479,3 +484,143 @@ def apply_synthetic_phone_occlusion(
         new_strain[5] = max(float(new_strain[5]), 0.60 * torque_strain)
 
     return out_rgb, new_scores, new_strain, com_bal
+
+
+def apply_synthetic_phone_occlusion_v1(
+    img_rgb: np.ndarray,
+    uv_px: np.ndarray,
+    xyz_norm: np.ndarray,
+    scores: np.ndarray,
+    muscle_mvc: np.ndarray,
+    strain: np.ndarray,
+    is_right: bool = True,
+    rng: Optional[np.random.Generator] = None,
+    landscape_prob: float = 0.35,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float, Optional[Tuple[float, float, float, float]]]:
+    """v1.0 phone occlusion synthesizer returning `(rgb, scores, muscle_mvc, strain, com_bal, phone_bbox_px)`."""
+    if rng is None:
+        rng = np.random.default_rng()
+
+    h, w = img_rgb.shape[:2]
+    hand_min = uv_px.min(axis=0)
+    hand_max = uv_px.max(axis=0)
+    hand_span = max(float(hand_max[0] - hand_min[0]), float(hand_max[1] - hand_min[1]), 40.0)
+    grip_center = np.mean(uv_px[[0, 2, 5, 9, 13, 17]], axis=0)
+
+    is_landscape = float(rng.random()) < landscape_prob
+    width_ratio = float(rng.uniform(0.62, 1.08))
+    short_px = int(np.clip(round(hand_span * width_ratio * 0.78), 28, int(min(w, h) * 0.54)))
+    aspect = float(rng.uniform(1.85, 2.25))
+    long_px = int(np.clip(round(short_px * aspect), 56, int(max(w, h) * 0.84)))
+
+    if not is_landscape:
+        pw, ph = short_px, long_px
+        r_bucket = float(rng.random())
+        if r_bucket < 0.35:
+            overhang = float(rng.uniform(-0.08, 0.14))
+        elif r_bucket < 0.65:
+            overhang = float(rng.uniform(0.14, 0.28))
+        else:
+            overhang = float(rng.uniform(0.28, 0.46))
+
+        tilt_deg = float(rng.uniform(-22.0, 22.0))
+        rad = math.radians(tilt_deg)
+        axis_vec = np.array([math.sin(rad), -math.cos(rad)], dtype=np.float32)
+
+        lateral_dir = uv_px[9] - uv_px[2]
+        lat_unit = lateral_dir / (float(np.linalg.norm(lateral_dir)) + 1e-6)
+        lat_shift = lat_unit * float(rng.uniform(0.05, 0.22)) * pw
+
+        phone_center = grip_center + axis_vec * (overhang * ph) + lat_shift
+        phone_center[0] = float(np.clip(phone_center[0], pw * 0.30, w - pw * 0.30))
+        phone_center[1] = float(np.clip(phone_center[1], ph * 0.30, h - ph * 0.30))
+        effective_overhang = float(np.dot(phone_center - grip_center, axis_vec)) / max(float(ph), 1.0)
+        landscape_side_hold = False
+    else:
+        pw, ph = long_px, short_px
+        tilt_deg = float(rng.uniform(-16.0, 16.0))
+        rad = math.radians(tilt_deg)
+        horiz_vec = np.array([math.cos(rad), math.sin(rad)], dtype=np.float32)
+        up_vec = np.array([math.sin(rad), -math.cos(rad)], dtype=np.float32)
+
+        if float(rng.random()) < 0.65:
+            landscape_side_hold = True
+            finger_dir_x = float(np.mean(uv_px[[8, 12, 16], 0]) - uv_px[0, 0])
+            sign = -1.0 if finger_dir_x < 0 else 1.0
+            r_b = float(rng.random())
+            if r_b < 0.25:
+                lat_overhang = float(rng.uniform(0.02, 0.14))
+            elif r_b < 0.60:
+                lat_overhang = float(rng.uniform(0.16, 0.30))
+            else:
+                lat_overhang = float(rng.uniform(0.30, 0.44))
+            vert_jitter = float(rng.uniform(-0.18, 0.18)) * ph
+            phone_center = grip_center + horiz_vec * (sign * lat_overhang * pw) + up_vec * vert_jitter
+            phone_center[0] = float(np.clip(phone_center[0], pw * 0.30, w - pw * 0.30))
+            phone_center[1] = float(np.clip(phone_center[1], ph * 0.30, h - ph * 0.30))
+            effective_overhang = abs(float(np.dot(phone_center - grip_center, horiz_vec))) / max(float(pw), 1.0)
+        else:
+            landscape_side_hold = False
+            vert_overhang = float(rng.uniform(0.22, 0.45))
+            horiz_jitter = float(rng.uniform(-0.15, 0.15)) * pw
+            phone_center = grip_center + up_vec * (vert_overhang * ph) + horiz_vec * horiz_jitter
+            phone_center[0] = float(np.clip(phone_center[0], pw * 0.30, w - pw * 0.30))
+            phone_center[1] = float(np.clip(phone_center[1], ph * 0.30, h - ph * 0.30))
+            effective_overhang = abs(float(np.dot(phone_center - grip_center, up_vec))) / max(float(ph), 1.0)
+            width_ratio = max(width_ratio, float(rng.uniform(1.10, 1.45)))
+
+    phone_rgb, phone_alpha = _create_phone_texture(ph, pw, rng)
+    warped_rgb, warped_alpha = _warp_phone_with_optional_perspective(
+        phone_rgb, phone_alpha, phone_center, tilt_deg, w, h, rng, persp_prob=0.55
+    )
+
+    ys, xs = np.where(warped_alpha > 20)
+    phone_bbox: Optional[Tuple[float, float, float, float]] = None
+    if len(xs) >= 16:
+        phone_bbox = (float(xs.min()), float(ys.min()), float(xs.max()), float(ys.max()))
+
+    sh_dx = int(rng.integers(-10, 11))
+    sh_dy = int(rng.integers(2, 12))
+    M_sh = np.float32([[1, 0, sh_dx], [0, 1, sh_dy]])
+    shadow_mask = cv2.warpAffine(warped_alpha, M_sh, (w, h), borderValue=0)
+    shadow_blur = cv2.GaussianBlur(shadow_mask, (15, 15), 5.0).astype(np.float32) / 255.0
+    shadow_strength = float(rng.uniform(0.15, 0.38))
+
+    canvas = img_rgb.astype(np.float32) * (1.0 - shadow_blur[..., None] * shadow_strength)
+
+    fg_mask = np.zeros((h, w), dtype=np.uint8)
+    tip_radius = max(3, int(round(hand_span * 0.068)))
+    phone_dist_from_edge = cv2.distanceTransform(warped_alpha, cv2.DIST_L2, 5)
+    edge_band = max(4.0, short_px * 0.24)
+
+    thumb_fg_joints = (2, 3, 4) if landscape_side_hold else (3, 4)
+    for j in (2, 3, 4, 8, 12, 16, 20):
+        jx, jy = int(round(uv_px[j, 0])), int(round(uv_px[j, 1]))
+        if 0 <= jx < w and 0 <= jy < h:
+            if j in thumb_fg_joints or (j not in (2,) and phone_dist_from_edge[jy, jx] <= edge_band):
+                r_j = int(round(tip_radius * (1.30 if j in (2, 3, 4) else 0.95)))
+                cv2.circle(fg_mask, (jx, jy), r_j, 255, -1, cv2.LINE_AA)
+
+    thumb_pairs = [(2, 3), (3, 4)] if landscape_side_hold else [(3, 4)]
+    for a, b in thumb_pairs:
+        pa = (int(round(uv_px[a, 0])), int(round(uv_px[a, 1])))
+        pb = (int(round(uv_px[b, 0])), int(round(uv_px[b, 1])))
+        cv2.line(fg_mask, pa, pb, 255, max(3, int(tip_radius * 1.5)), cv2.LINE_AA)
+
+    fg_soft = cv2.GaussianBlur(fg_mask, (5, 5), 1.2).astype(np.float32) / 255.0
+    eff_alpha = (warped_alpha.astype(np.float32) / 255.0) * (1.0 - 0.90 * fg_soft)
+    eff_a3 = eff_alpha[..., None]
+    out_rgb = np.clip(warped_rgb.astype(np.float32) * eff_a3 + canvas * (1.0 - eff_a3), 0.0, 255.0).astype(np.uint8)
+
+    ev = evaluate_hand_ergonomics(
+        xyz_norm,
+        handedness="right" if is_right else "left",
+        device_spec=DeviceMechanicsSpec(
+            mass_g=200.0,
+            overhang_ratio=effective_overhang,
+            width_ratio=width_ratio,
+            aspect_ratio=aspect,
+            is_landscape=is_landscape,
+        ),
+    )
+    return out_rgb, ev.as_score_vector(), ev.muscle_group_mvc.copy(), ev.joint_strain.copy(), float(ev.com_balance), phone_bbox

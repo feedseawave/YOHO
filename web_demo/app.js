@@ -1,35 +1,39 @@
 /**
- * YOHO v0.4 (You Only Hold Once) — 100% Client-Side 3-Stage Hybrid Browser Engine
- *   Stage 1: MediaPipe HandLandmarker (orig -> 30% BORDER_REPLICATE pad) for pixel-accurate 2D 21/42-joint landmarks
- *   Stage 2: MediaPipe EfficientDet-Lite0 for open-world device detection (physical CoM lever arm + ironclad refusal)
- *   Stage 3: YOHO v0.4 ONNX (9.12M ConvNeXt-Pico FPN + DSNT) for 0-10 comfort, joint strain, visual CoM & occlusion rescue
+ * YOHO v1.0 (You Only Hold Once) — 100% MediaPipe-Free Pure-ONNX Client-Side Musculoskeletal Engine
+ *   Stage 1: yoho_det.onnx (4.5M MobileNetV3-Large BiFPN, 384x384) -> open-world 0/1/2-hand + device boxes
+ *   Stage 2: yoho_biomech.onnx (10.7M ConvNeXt-Pico 64x64 FPN + 512-bin SimCC, 256x256) -> sub-pixel 2D, 3D, %MVC, 0-10 scores & presence
+ *   Stage 3: myohand_solver.js (23-DoF x 39-Muscle MyoHand Nesterov QP) -> live N*m torque, N grip force & %MVC recruitment at 60 FPS!
  *
- * All 3 assets load from the same Hugging Face repo (with Google Storage fallback) and cache locally via Cache API.
- * Mirrors Python src/app.py 1-to-1. Zero server uploads.
+ * Zero MediaPipe, zero TFLite, zero server uploads. Mirrors Python src/app.py 1-to-1.
  */
 
-const CACHE_NAME = "yoho-hybrid-bundle-v0.4";
+import {
+  DEFAULT_DEVICE_MASS_G,
+  MUSCLE_GROUP_META,
+  assessDiscomfortRisk,
+  formatEndurance,
+  solveDeviceComMechanics,
+  solveVisualFallbackMechanics,
+  sweepMassThresholds,
+} from "./myohand_solver.js?v=1.0.3";
+
+const CACHE_NAME = "yoho-pure-onnx-v1.0";
 const IS_LOCAL = location.hostname === "127.0.0.1" || location.hostname === "localhost";
 const HF_BASE = "https://huggingface.co/feedseawave/YOHO/resolve/main";
 
 const ASSET_URLS = {
-  yoho: IS_LOCAL ? ["./yoho_v0_4.onnx"] : [`${HF_BASE}/yoho_v0_4.onnx`],
-  hand: IS_LOCAL
-    ? ["./hand_landmarker.task"]
-    : [
-        `${HF_BASE}/hand_landmarker.task`,
-        "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task",
-      ],
-  device: IS_LOCAL
-    ? ["./efficientdet_lite0.tflite"]
-    : [
-        `${HF_BASE}/efficientdet_lite0.tflite`,
-        "https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite0/int8/1/efficientdet_lite0.tflite",
-      ],
+  det: IS_LOCAL ? ["./yoho_det.onnx"] : [`${HF_BASE}/yoho_det.onnx`],
+  biomech: IS_LOCAL ? ["./yoho_biomech.onnx"] : [`${HF_BASE}/yoho_biomech.onnx`],
 };
 
-const IMG_SIZE = 224;
-const OCCLUDED_PRESENCE_THRESHOLD = 0.78;
+const DET_IMG_SIZE = 384;
+const POSE_IMG_SIZE = 256;
+const CROP_EXPAND = 1.80;
+const DET_HAND_THRESH = 0.34;
+const DET_DEV_THRESH = 0.30;
+const STAGE2_PRESENCE_THRESH = 0.48;
+const OCCLUDED_PRESENCE_THRESH = 0.80;
+
 const IMAGENET_MEAN = [0.485, 0.456, 0.406];
 const IMAGENET_STD = [0.229, 0.224, 0.225];
 
@@ -52,11 +56,11 @@ const HAND_BONES = [
 ];
 
 const SUBSCORE_META = [
-  { key: "thumb", label: "Thumb Comfort" },
+  { key: "thumb", label: "Thumb Load & Reach" },
   { key: "finger_posture", label: "Four-Finger Posture" },
-  { key: "splay_synergy", label: "Inter-Finger Splay" },
-  { key: "grip_arch", label: "Grip Arch Stability" },
-  { key: "com_balance", label: "CoM Torque Balance" },
+  { key: "splay_synergy", label: "Intrinsic Splay & Synergy" },
+  { key: "grip_arch", label: "Palm Arch & Force Closure" },
+  { key: "com_balance", label: "CoM Torque & Wrist Balance" },
 ];
 
 const SAMPLE_IMAGES = [
@@ -66,7 +70,7 @@ const SAMPLE_IMAGES = [
   { file: "examples/sample_negative.jpg", label: "Non-hand" },
 ];
 
-// DOM references
+// DOM elements
 const landingView = document.getElementById("landingView");
 const workspaceView = document.getElementById("workspaceView");
 const landingEvalCover = document.getElementById("landingEvalCover");
@@ -88,28 +92,41 @@ const mirrorBtn = document.getElementById("mirrorBtn");
 const saveBtn = document.getElementById("saveBtn");
 const overlayCanvas = document.getElementById("overlayCanvas");
 const detectStrip = document.getElementById("detectStrip");
+const massSlider = document.getElementById("massSlider");
+const massVal = document.getElementById("massVal");
+const massZoneTrack = document.getElementById("massZoneTrack");
+const massBudgetSummary = document.getElementById("massBudgetSummary");
+const massPresets = document.getElementById("massPresets");
+const comSlider = document.getElementById("comSlider");
+const comVal = document.getElementById("comVal");
 const refusalPanel = document.getElementById("refusalPanel");
 const refusalReason = document.getElementById("refusalReason");
 const scorePanel = document.getElementById("scorePanel");
-const occNotice = document.getElementById("occNotice");
 const scoreMeterFill = document.getElementById("scoreMeterFill");
-const overallScoreEl = document.getElementById("overallScore");
-const comfortLevelEl = document.getElementById("comfortLevel");
+const peakHeroNumEl = document.getElementById("peakHeroNum");
+const riskBadgeEl = document.getElementById("riskBadge");
+const riskBannerEl = document.getElementById("riskBanner");
+const riskHeadlineEl = document.getElementById("riskHeadline");
+const riskTriggersEl = document.getElementById("riskTriggers");
 const handCountPill = document.getElementById("handCountPill");
 const presencePill = document.getElementById("presencePill");
 const latencyPill = document.getElementById("latencyPill");
-const subscoresList = document.getElementById("subscoresList");
+const torqueValEl = document.getElementById("torqueVal");
+const leverValEl = document.getElementById("leverVal");
+const clampValEl = document.getElementById("clampVal");
+const enduranceValEl = document.getElementById("enduranceVal");
+const mvcList = document.getElementById("mvcList");
 const dualTableWrap = document.getElementById("dualTableWrap");
 const dualTableBody = document.getElementById("dualTableBody");
 const strainChips = document.getElementById("strainChips");
 const adviceList = document.getElementById("adviceList");
 
-let ortSession = null;
-let handLandmarker = null;
-let objectDetector = null;
+let detSession = null;
+let biomechSession = null;
 let currentSourceImg = null;
 let lastAnnotatedCanvas = null;
 let lastRawCanvas = null;
+let cachedEvalState = null; // Stores CNN outputs so mass/CoM sliders re-solve instantaneously!
 let pendingImg = null;
 let activeExampleFile = null;
 let isMirrored = false;
@@ -143,6 +160,13 @@ function scoreColor(score) {
   return "#dc2626";
 }
 
+function mvcColor(mvc) {
+  if (mvc < 8.0) return "#16a34a";
+  if (mvc < 15.0) return "#65a30d";
+  if (mvc < 26.0) return "#d97706";
+  return "#dc2626";
+}
+
 function strainToRgb(strain) {
   const s = clamp(strain, 0, 1);
   if (s < 0.5) {
@@ -162,61 +186,10 @@ function strainToRgb(strain) {
 }
 
 function comfortLevel(score) {
-  if (score >= 8.0) return { label: "Very comfortable", cls: "good", color: "#16a34a" };
+  if (score >= 8.0) return { label: "Effortless (<8% MVC)", cls: "good", color: "#16a34a" };
   if (score >= 6.0) return { label: "Comfortable", cls: "ok", color: "#65a30d" };
-  if (score >= 4.0) return { label: "Mild–moderate discomfort", cls: "warn", color: "#d97706" };
-  return { label: "High strain risk", cls: "bad", color: "#dc2626" };
-}
-
-function generateAdvice(scores) {
-  const advice = [];
-  if (scores.com_balance < 6.5) {
-    advice.push(
-      "Grip center is offset from the device Center of Mass (top-heavy or lateral cantilever tipping torque). Shift grip closer to the CoM or improve weight distribution and side grip friction."
-    );
-  }
-  if (scores.thumb < 6.5) {
-    advice.push(
-      "Elevated thumb load (wide abduction or extreme cross-screen reach). Reduce effective grip width or lower high-frequency one-handed targets."
-    );
-  }
-  if (scores.finger_posture < 6.5) {
-    advice.push(
-      "Four-finger joints deviate from neutral functional resting ROM. Refine back contour curvature and grip thickness."
-    );
-  }
-  if (scores.splay_synergy < 6.5) {
-    advice.push(
-      "High inter-finger splay or ring/pinky divergence (typical of pinky-shelf support fatigue). Improve side-edge support and balance."
-    );
-  }
-  if (scores.grip_arch < 6.5) {
-    advice.push(
-      "Insufficient palm-arch support (pinch-dominant or overly rigid hold). Increase palm contact area for stable load sharing."
-    );
-  }
-  if (advice.length === 0) {
-    advice.push(
-      "Grasp posture stays close to neutral functional resting alignment with balanced CoM and low joint strain."
-    );
-  }
-  return advice;
-}
-
-// Exact mirror of src/ergonomics.py zone_penalty & compute_com_balance_score
-function zonePenalty(val, low, high, lowSpan, highSpan, power, lowWeight = 1.0, highWeight = 1.0) {
-  if (val < low) return clamp(lowWeight * Math.pow((low - val) / Math.max(lowSpan, 1e-6), power), 0, 1);
-  if (val > high) return clamp(highWeight * Math.pow((val - high) / Math.max(highSpan, 1e-6), power), 0, 1);
-  return 0.0;
-}
-
-function computeComBalanceScore(overhangRatio, widthRatio = 1.0, isLandscape = false) {
-  const pTorque = isLandscape
-    ? zonePenalty(Math.abs(overhangRatio), 0.0, 0.11, 0.10, 0.25, 1.40, 1.0, 1.25)
-    : zonePenalty(overhangRatio, -0.16, 0.14, 0.34, 0.30, 1.45, 0.90, 1.15);
-  const pWidth = zonePenalty(widthRatio, 0.65, 1.18, 0.45, 0.55, 1.5, 0.55, 0.95);
-  const strain = clamp(0.82 * pTorque + 0.18 * pWidth, 0, 1);
-  return clamp(10.0 * (1.0 - strain), 0, 10);
+  if (score >= 4.0) return { label: "Moderate fatigue (>15% MVC)", cls: "warn", color: "#d97706" };
+  return { label: "High musculoskeletal load", cls: "bad", color: "#dc2626" };
 }
 
 function combineOverallComfort(thumb, finger, splay, arch, com) {
@@ -231,29 +204,66 @@ function combineDualHandErgonomics(handScores, palmCentersNorm) {
   if (palmCentersNorm && palmCentersNorm.length >= 2) {
     const dx = Math.abs(palmCentersNorm[0][0] - palmCentersNorm[1][0]);
     const dy = Math.abs(palmCentersNorm[0][1] - palmCentersNorm[1][1]);
-    const sep = Math.hypot(dx, dy);
-    supportBonus = clamp((sep - 0.06) / 0.16, 0.35, 1.0);
+    supportBonus = clamp((Math.hypot(dx, dy) - 0.06) / 0.16, 0.35, 1.0);
   }
   const rawCom = Math.max(s1.com_balance, s2.com_balance);
   const dualCom = clamp(rawCom + supportBonus * (9.5 - rawCom) * 0.78, rawCom, 9.6);
   const merged = {};
   for (const key of ["thumb", "finger_posture", "splay_synergy", "grip_arch"]) {
-    const v1 = s1[key];
-    const v2 = s2[key];
-    merged[key] = round1(0.65 * (0.5 * (v1 + v2)) + 0.35 * Math.min(v1, v2));
+    merged[key] = round1(0.65 * (0.5 * (s1[key] + s2[key])) + 0.35 * Math.min(s1[key], s2[key]));
   }
   merged.com_balance = round1(dualCom);
   merged.overall = round1(
-    combineOverallComfort(
-      merged.thumb, merged.finger_posture, merged.splay_synergy, merged.grip_arch, merged.com_balance
-    )
+    combineOverallComfort(merged.thumb, merged.finger_posture, merged.splay_synergy, merged.grip_arch, merged.com_balance)
   );
   return merged;
 }
 
-/**
- * Download an asset from the first reachable mirror, with Cache API persistence & progress callback.
- */
+function generateAdvice(mvc, mech, risk, sweep, massG) {
+  const advice = [];
+
+  if (sweep && sweep.discomfortOnsetG !== null && massG >= sweep.discomfortOnsetG) {
+    const targetG = sweep.sustainedLimitG !== null ? sweep.sustainedLimitG : Math.max(60, sweep.discomfortOnsetG - 40);
+    advice.push(
+      `Current mass (${massG} g) exceeds this posture's discomfort threshold (≥${sweep.discomfortOnsetG} g). Reducing device weight toward ≤${targetG} g or shifting CoM closer to the palm brings peak load back inside the 15% MVC sustained-hold envelope.`
+    );
+  } else if (sweep && sweep.discomfortOnsetG !== null) {
+    advice.push(
+      `Mass margin: this grip remains below multi-factor discomfort up to ~${sweep.discomfortOnsetG} g (drag the Device mass bar or CoM shift slider to inspect the exact transition).`
+    );
+  }
+
+  if (mech.tippingTorqueNm > 0.045) {
+    advice.push(
+      `Overturning torque is ${mech.tippingTorqueNm.toFixed(3)} N·m (${mech.leverArmMm.toFixed(1)} mm lever arm, ${mech.requiredGripForceN.toFixed(1)} N anti-slip clamp), driving wrist stabilizers (ECR/ECU/FCU) and extrinsic flexor effort. Move hand closer to CoM or lower top-heavy camera mass.`
+    );
+  }
+
+  // Highlight whichever anatomical muscle groups cross Rohmert's 15% MVC sustained-hold limit
+  const sortedGroups = MUSCLE_GROUP_META.map((g, i) => ({ label: g.label, val: mvc[i] || 0 }))
+    .filter((g) => g.val > 15.0)
+    .sort((a, b) => b.val - a.val);
+  if (sortedGroups.length > 0) {
+    const topStr = sortedGroups.slice(0, 2).map((g) => `${g.label} (${g.val.toFixed(1)}% MVC)`).join(" and ");
+    advice.push(
+      `Primary fatigue bottleneck: ${topStr} exceed Rohmert's 15% MVC sustained-endurance threshold (${formatEndurance(risk.enduranceMin)} estimated hold before localized fatigue).`
+    );
+  }
+
+  if (mvc[5] > 18.0) {
+    advice.push(
+      "Elevated Pinky & Hypothenar load (ADM/FDM/ODM) indicates fifth-digit shelf compensation. Increase side-bezel friction or grip contour so weight does not rest on the pinky edge."
+    );
+  }
+
+  if (advice.length === 0) {
+    advice.push(
+      "All 6 MyoHand muscle groups stay within the low-fatigue aerobic envelope (≤15% MVC) with minimal overturning torque and neutral joint alignment."
+    );
+  }
+  return advice;
+}
+
 async function fetchAssetWithCache(urls, label, basePct, spanPct) {
   const useCache = "caches" in window && !IS_LOCAL;
   if (useCache) {
@@ -267,7 +277,7 @@ async function fetchAssetWithCache(urls, label, basePct, spanPct) {
         }
       }
     } catch {
-      // Cache API unavailable in private browsing
+      // Private browsing fallback
     }
   }
 
@@ -288,11 +298,10 @@ async function fetchAssetWithCache(urls, label, basePct, spanPct) {
         if (done) break;
         chunks.push(value);
         received += value.byteLength;
-        const mb = (received / 1048576).toFixed(1);
         if (total > 0) {
+          const mb = (received / 1048576).toFixed(1);
           const totMb = (total / 1048576).toFixed(1);
-          const pct = basePct + Math.round((received / total) * spanPct);
-          setStatus("loading", `Downloading ${label} (${mb} / ${totMb} MB)...`, pct);
+          setStatus("loading", `Downloading ${label} (${mb} / ${totMb} MB)...`, basePct + Math.round((received / total) * spanPct));
         }
       }
       const bytes = new Uint8Array(received);
@@ -304,9 +313,7 @@ async function fetchAssetWithCache(urls, label, basePct, spanPct) {
       if (useCache) {
         try {
           const cache = await caches.open(CACHE_NAME);
-          await cache.put(url, new Response(bytes.buffer.slice(0), {
-            headers: { "Content-Type": "application/octet-stream" },
-          }));
+          await cache.put(url, new Response(bytes.buffer.slice(0), { headers: { "Content-Type": "application/octet-stream" } }));
         } catch {
           // Non-fatal
         }
@@ -320,46 +327,22 @@ async function fetchAssetWithCache(urls, label, basePct, spanPct) {
 }
 
 async function initAllModels() {
-  // Single-threaded WASM works cleanly on static hosts without COOP/COEP headers
   ort.env.wasm.wasmPaths = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.21.0/dist/";
   ort.env.wasm.numThreads = 1;
 
-  const [yohoBytes, handBytes, deviceBytes] = [
-    await fetchAssetWithCache(ASSET_URLS.yoho, "YOHO v0.4 ONNX (1/3)", 2, 62),
-    await fetchAssetWithCache(ASSET_URLS.hand, "HandLandmarker (2/3)", 64, 14),
-    await fetchAssetWithCache(ASSET_URLS.device, "Device Detector (3/3)", 78, 10),
-  ];
+  const detBytes = await fetchAssetWithCache(ASSET_URLS.det, "YOHO Detector ONNX (1/2)", 2, 28);
+  const bioBytes = await fetchAssetWithCache(ASSET_URLS.biomech, "YOHO SimCC+MyoHand ONNX (2/2)", 30, 60);
 
-  setStatus("loading", "Compiling WebAssembly inference sessions...", 92);
-  const [sess, visionMod] = await Promise.all([
-    ort.InferenceSession.create(yohoBytes, {
-      executionProviders: ["wasm"],
-      graphOptimizationLevel: "all",
-    }),
-    import("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.21/vision_bundle.mjs"),
+  setStatus("loading", "Compiling pure-ONNX WebAssembly sessions...", 92);
+  const [sDet, sBio] = await Promise.all([
+    ort.InferenceSession.create(detBytes, { executionProviders: ["wasm"], graphOptimizationLevel: "all" }),
+    ort.InferenceSession.create(bioBytes, { executionProviders: ["wasm"], graphOptimizationLevel: "all" }),
   ]);
-  ortSession = sess;
-
-  const fileset = await visionMod.FilesetResolver.forVisionTasks(
-    "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.21/wasm"
-  );
-  handLandmarker = await visionMod.HandLandmarker.createFromOptions(fileset, {
-    baseOptions: { modelAssetBuffer: handBytes },
-    runningMode: "IMAGE",
-    numHands: 2,
-    minHandDetectionConfidence: 0.18,
-    minHandPresenceConfidence: 0.18,
-  });
-  objectDetector = await visionMod.ObjectDetector.createFromOptions(fileset, {
-    baseOptions: { modelAssetBuffer: deviceBytes },
-    runningMode: "IMAGE",
-    scoreThreshold: 0.28,
-    maxResults: 5,
-    categoryAllowlist: ["cell phone", "remote"],
-  });
+  detSession = sDet;
+  biomechSession = sBio;
 
   isReady = true;
-  setStatus("ready", "Ready · 3 models loaded locally (HandLandmarker, EfficientDet, YOHO v0.4)");
+  setStatus("ready", "Ready · 100% Pure ONNX loaded locally (yoho_det + yoho_biomech + MyoHand 39-Muscle QP)");
   if (pendingImg) {
     const next = pendingImg;
     pendingImg = null;
@@ -398,255 +381,489 @@ function makeReplicatePaddedCanvas(srcCanvas, padL, padT, padR, padB) {
   return outCanvas;
 }
 
-function parseMpHands(res, w, h, padOffset = 0) {
-  if (!res || !res.landmarks || res.landmarks.length === 0) return [];
-  return res.landmarks.map((lms, idx) => {
-    const uv = lms.map((p) => [p.x * w - padOffset, p.y * h - padOffset]);
-    const world = res.worldLandmarks && res.worldLandmarks[idx] ? res.worldLandmarks[idx] : null;
-    let label = "right";
-    let conf = 0.5;
-    if (res.handedness && res.handedness[idx] && res.handedness[idx][0]) {
-      const cat = res.handedness[idx][0];
-      label = String(cat.categoryName || "").toLowerCase() === "left" ? "left" : "right";
-      conf = Number(cat.score || 0.5);
-    }
-    return { uv, world, anatomical_hand: label, conf };
-  });
-}
-
-/**
- * Robust orig -> 30% BORDER_REPLICATE padded MediaPipe HandLandmarker (rescues tight close-ups).
- */
-function detectHandsRobust(srcCanvas) {
-  if (!handLandmarker) return [];
-  const w = srcCanvas.width;
-  const h = srcCanvas.height;
-  let raw = parseMpHands(handLandmarker.detect(srcCanvas), w, h, 0);
-  if (raw.length === 0) {
-    const pad = Math.round(Math.max(w, h) * 0.30);
-    const padded = makeReplicatePaddedCanvas(srcCanvas, pad, pad, pad, pad);
-    raw = parseMpHands(handLandmarker.detect(padded), padded.width, padded.height, pad);
-  }
-
-  let hands = raw.map((item) => {
-    const xs = item.uv.map((p) => p[0]);
-    const ys = item.uv.map((p) => p[1]);
-    const minX = Math.min(...xs), maxX = Math.max(...xs);
-    const minY = Math.min(...ys), maxY = Math.max(...ys);
-    const span = Math.max(maxX - minX, maxY - minY, 1.0);
-    const cx = 0.5 * (minX + maxX);
-    const cy = 0.5 * (minY + maxY);
-    return {
-      ...item,
-      span,
-      rel_span: span / Math.max(w, h),
-      center_px: [cx, cy],
-      center_norm: [cx / Math.max(w, 1), cy / Math.max(h, 1)],
-    };
-  });
-
-  if (hands.length === 2) {
-    const dist = Math.hypot(
-      hands[0].center_px[0] - hands[1].center_px[0],
-      hands[0].center_px[1] - hands[1].center_px[1]
-    );
-    if (dist < 0.35 * Math.min(hands[0].span, hands[1].span)) {
-      hands = [hands[0].conf >= hands[1].conf ? hands[0] : hands[1]];
-    }
-  }
-  hands.sort((a, b) => a.center_px[0] - b.center_px[0]);
-  if (hands.length === 2 && hands[0].anatomical_hand === hands[1].anatomical_hand) {
-    hands[0].anatomical_hand = "left";
-    hands[1].anatomical_hand = "right";
-  }
-  return hands;
-}
-
-function detectDevices(srcCanvas) {
-  if (!objectDetector) return [];
-  const w = srcCanvas.width;
-  const h = srcCanvas.height;
-  const res = objectDetector.detect(srcCanvas);
-  if (!res || !res.detections || res.detections.length === 0) return [];
-  const out = [];
-  for (const det of res.detections) {
-    const bb = det.boundingBox;
-    const x1 = Math.max(0, Math.floor(bb.originX));
-    const y1 = Math.max(0, Math.floor(bb.originY));
-    const x2 = Math.min(w, Math.ceil(bb.originX + bb.width));
-    const y2 = Math.min(h, Math.ceil(bb.originY + bb.height));
-    if (x2 - x1 < 18 || y2 - y1 < 18) continue;
-    const cat = det.categories[0];
-    out.push({ box: [x1, y1, x2, y2], score: Number(cat.score), label: String(cat.categoryName) });
-  }
-  out.sort((a, b) => b.score - a.score);
-  return out;
-}
-
-function matchDeviceAndPhysicalCom(uv, handSpan, devices) {
-  if (!devices || devices.length === 0) return null;
-  const idxs = [0, 5, 9, 13, 17];
-  let gx = 0, gy = 0;
-  for (const i of idxs) {
-    gx += uv[i][0];
-    gy += uv[i][1];
-  }
-  gx /= idxs.length;
-  gy /= idxs.length;
-
-  let bestDev = null;
-  let bestDist = Infinity;
-  for (const dev of devices) {
-    const [x1, y1, x2, y2] = dev.box;
-    const dw = Math.max(1, x2 - x1);
-    const dh = Math.max(1, y2 - y1);
-    const dxOut = Math.max(x1 - gx, 0, gx - x2);
-    const dyOut = Math.max(y1 - gy, 0, gy - y2);
-    const dBox = Math.hypot(dxOut, dyOut);
-    if (dBox <= 0.48 * Math.max(dw, dh) && dBox < bestDist) {
-      bestDist = dBox;
-      bestDev = dev;
-    }
-  }
-  if (!bestDev) return null;
-
-  const [x1, y1, x2, y2] = bestDev.box;
-  const dw = Math.max(1, x2 - x1);
-  const dh = Math.max(1, y2 - y1);
-  const pcx = 0.5 * (x1 + x2);
-  const pcy = 0.5 * (y1 + y2);
-
-  let physCom;
-  if (dw > dh * 1.15) {
-    const latOh = Math.abs(pcx - gx) / dw;
-    const vertOh = (gy - pcy) / dh;
-    if (latOh >= Math.abs(vertOh) * 0.72) {
-      physCom = computeComBalanceScore(latOh, 1.0, true);
-    } else {
-      const widthR = clamp(Math.max(1.08, (dw / Math.max(handSpan, 1)) * 0.65), 0.85, 1.55);
-      physCom = computeComBalanceScore(vertOh * 0.85, widthR, false);
-    }
-  } else {
-    const vertOh = (gy - pcy) / dh;
-    const widthR = clamp((dw / Math.max(handSpan, 1)) * 0.78, 0.70, 1.35);
-    physCom = computeComBalanceScore(vertOh, widthR, false);
-  }
-  return { device: bestDev, physCom, deviceCenter: [pcx, pcy], palmCenter: [gx, gy] };
-}
-
-function computeHandCropBox(hand, imgW, imgH, otherHand = null, expandFactor = 2.75) {
-  const [cx, cy] = hand.center_px;
-  const span = hand.span;
-  const dx = hand.uv[9][0] - hand.uv[0][0];
-  const dy = hand.uv[9][1] - hand.uv[0][1];
-  const dNorm = Math.hypot(dx, dy) + 1e-6;
-  const cxS = cx + (dx / dNorm) * (0.22 * span);
-  const cyS = cy + (dy / dNorm) * (0.22 * span);
-
-  let x1, y1, x2, y2;
-  if (otherHand) {
-    const side = Math.max(span * 2.35, Math.min(imgW, imgH) * 0.34);
-    const ox = otherHand.center_px[0];
-    const midX = 0.5 * (cx + ox);
-    const half = side * 0.5;
-    if (cx < ox) {
-      x1 = Math.max(0, Math.round(cxS - half));
-      x2 = Math.min(imgW, Math.max(Math.round(cx + 0.68 * span), Math.round(midX + 0.12 * span)));
-      x2 = Math.min(imgW, Math.max(x2, x1 + Math.floor(span * 1.4)));
-    } else {
-      x2 = Math.min(imgW, Math.round(cxS + half));
-      x1 = Math.max(0, Math.min(Math.round(cx - 0.68 * span), Math.round(midX - 0.12 * span)));
-      x1 = Math.max(0, Math.min(x1, x2 - Math.floor(span * 1.4)));
-    }
-    y1 = Math.max(0, Math.round(cyS - half));
-    y2 = Math.min(imgH, Math.round(cyS + half));
-  } else {
-    const side = Math.max(span * expandFactor, Math.min(imgW, imgH) * 0.44);
-    const half = side * 0.5;
-    x1 = Math.max(0, Math.round(cxS - half));
-    y1 = Math.max(0, Math.round(cyS - half));
-    x2 = Math.min(imgW, Math.round(cxS + half));
-    y2 = Math.min(imgH, Math.round(cyS + half));
-  }
-  if (x2 - x1 < 24 || y2 - y1 < 24) return [0, 0, imgW, imgH];
-  return [x1, y1, x2, y2];
-}
-
-function preprocessCrop(srcCanvas, box) {
-  const [x1, y1, x2, y2] = box;
-  const cw = x2 - x1;
-  const ch = y2 - y1;
-  const side = Math.max(cw, ch);
-  const padL = Math.floor((side - cw) / 2);
-  const padT = Math.floor((side - ch) / 2);
-  const padR = side - cw - padL;
-  const padB = side - ch - padT;
-
-  const cropCanvas = document.createElement("canvas");
-  cropCanvas.width = cw;
-  cropCanvas.height = ch;
-  cropCanvas.getContext("2d").drawImage(srcCanvas, x1, y1, cw, ch, 0, 0, cw, ch);
-
-  const sqCanvas = (cw === ch)
-    ? cropCanvas
-    : makeReplicatePaddedCanvas(cropCanvas, padL, padT, padR, padB);
-
-  const resCanvas = document.createElement("canvas");
-  resCanvas.width = IMG_SIZE;
-  resCanvas.height = IMG_SIZE;
-  const resCtx = resCanvas.getContext("2d", { willReadFrequently: true });
-  resCtx.imageSmoothingEnabled = true;
-  resCtx.imageSmoothingQuality = "medium";
-  resCtx.drawImage(sqCanvas, 0, 0, side, side, 0, 0, IMG_SIZE, IMG_SIZE);
-  const px = resCtx.getImageData(0, 0, IMG_SIZE, IMG_SIZE).data;
-
-  const chw = new Float32Array(3 * IMG_SIZE * IMG_SIZE);
-  const plane = IMG_SIZE * IMG_SIZE;
+function canvasToImageNetTensor(canvas, size) {
+  const px = canvas.getContext("2d", { willReadFrequently: true }).getImageData(0, 0, size, size).data;
+  const plane = size * size;
+  const chw = new Float32Array(3 * plane);
   for (let i = 0; i < plane; i++) {
     const p4 = i * 4;
     chw[i] = (px[p4] / 255 - IMAGENET_MEAN[0]) / IMAGENET_STD[0];
     chw[plane + i] = (px[p4 + 1] / 255 - IMAGENET_MEAN[1]) / IMAGENET_STD[1];
     chw[2 * plane + i] = (px[p4 + 2] / 255 - IMAGENET_MEAN[2]) / IMAGENET_STD[2];
   }
-  return new ort.Tensor("float32", chw, [1, 3, IMG_SIZE, IMG_SIZE]);
+  return new ort.Tensor("float32", chw, [1, 3, size, size]);
 }
 
-async function evaluateSingleRoi(srcCanvas, box, mpHand) {
-  const tensor = preprocessCrop(srcCanvas, box);
-  const outputs = await ortSession.run({ [ortSession.inputNames[0]]: tensor });
-  const outNames = ortSession.outputNames;
-  const scoresRaw = Array.from(outputs[outNames[0]].data);
-  const strain = Array.from(outputs[outNames[1]].data);
-  const presence = outNames.length >= 4 ? Number(outputs[outNames[3]].data[0]) : 1.0;
+function nmsBoxes(items, iouThresh, maxKeep) {
+  const sorted = [...items].sort((a, b) => b.score - a.score);
+  const keep = [];
+  const suppressed = new Uint8Array(sorted.length);
+  for (let i = 0; i < sorted.length && keep.length < maxKeep; i++) {
+    if (suppressed[i]) continue;
+    const bi = sorted[i].bbox;
+    keep.push(sorted[i]);
+    const areaI = Math.max(0, bi[2] - bi[0]) * Math.max(0, bi[3] - bi[1]);
+    for (let j = i + 1; j < sorted.length; j++) {
+      if (suppressed[j]) continue;
+      const bj = sorted[j].bbox;
+      const ix1 = Math.max(bi[0], bj[0]), iy1 = Math.max(bi[1], bj[1]);
+      const ix2 = Math.min(bi[2], bj[2]), iy2 = Math.min(bi[3], bj[3]);
+      const inter = Math.max(0, ix2 - ix1) * Math.max(0, iy2 - iy1);
+      const areaJ = Math.max(0, bj[2] - bj[0]) * Math.max(0, bj[3] - bj[1]);
+      if (inter / (areaI + areaJ - inter + 1e-7) > iouThresh) suppressed[j] = 1;
+    }
+  }
+  return keep;
+}
 
-  const scores = {
-    overall: round1(scoresRaw[0]),
-    thumb: round1(scoresRaw[1]),
-    finger_posture: round1(scoresRaw[2]),
-    splay_synergy: round1(scoresRaw[3]),
-    grip_arch: round1(scoresRaw[4]),
-    com_balance: round1(scoresRaw.length >= 6 ? scoresRaw[5] : 8.5),
+async function runDetectorPass(srcCanvas) {
+  const w = srcCanvas.width;
+  const h = srcCanvas.height;
+  const scale = Math.min(DET_IMG_SIZE / Math.max(w, 1), DET_IMG_SIZE / Math.max(h, 1));
+  const nw = Math.max(1, Math.round(w * scale));
+  const nh = Math.max(1, Math.round(h * scale));
+  const padX = Math.floor((DET_IMG_SIZE - nw) / 2);
+  const padY = Math.floor((DET_IMG_SIZE - nh) / 2);
+
+  const lb = document.createElement("canvas");
+  lb.width = DET_IMG_SIZE;
+  lb.height = DET_IMG_SIZE;
+  const lCtx = lb.getContext("2d", { willReadFrequently: true });
+  lCtx.fillStyle = "rgb(114, 114, 114)";
+  lCtx.fillRect(0, 0, DET_IMG_SIZE, DET_IMG_SIZE);
+  lCtx.drawImage(srcCanvas, 0, 0, w, h, padX, padY, nw, nh);
+
+  const tensor = canvasToImageNetTensor(lb, DET_IMG_SIZE);
+  const outs = await detSession.run({ [detSession.inputNames[0]]: tensor });
+  const data = outs[detSession.outputNames[0]].data; // (1, 3024, 6)
+  const N = data.length / 6;
+
+  const candHands = [];
+  const candDevs = [];
+  for (let i = 0; i < N; i++) {
+    const off = i * 6;
+    const hs = data[off + 4];
+    const ds = data[off + 5];
+    if (hs < DET_HAND_THRESH && ds < DET_DEV_THRESH) continue;
+
+    const x1 = clamp((data[off] * DET_IMG_SIZE - padX) / scale, 0, w);
+    const y1 = clamp((data[off + 1] * DET_IMG_SIZE - padY) / scale, 0, h);
+    const x2 = clamp((data[off + 2] * DET_IMG_SIZE - padX) / scale, 0, w);
+    const y2 = clamp((data[off + 3] * DET_IMG_SIZE - padY) / scale, 0, h);
+    if (x2 - x1 < 8 || y2 - y1 < 8) continue;
+
+    if (hs >= DET_HAND_THRESH) {
+      candHands.push({
+        category: "hand",
+        score: hs,
+        bbox: [x1, y1, x2, y2],
+        center: [0.5 * (x1 + x2), 0.5 * (y1 + y2)],
+        size: [x2 - x1, y2 - y1],
+      });
+    }
+    if (ds >= DET_DEV_THRESH) {
+      candDevs.push({
+        category: "device",
+        score: ds,
+        bbox: [x1, y1, x2, y2],
+        center: [0.5 * (x1 + x2), 0.5 * (y1 + y2)],
+        size: [x2 - x1, y2 - y1],
+      });
+    }
+  }
+  return {
+    hands: nmsBoxes(candHands, 0.45, 2),
+    devices: nmsBoxes(candDevs, 0.45, 3),
   };
+}
 
-  const indexedStrain = strain.map((v, i) => ({ name: JOINT_NAMES[i], val: v }));
-  indexedStrain.sort((a, b) => b.val - a.val);
+async function detectHandsAndDevices(srcCanvas) {
+  const w = srcCanvas.width;
+  const h = srcCanvas.height;
+  let { hands, devices } = await runDetectorPass(srcCanvas);
+
+  if (hands.length === 0) {
+    const pad = Math.round(Math.max(w, h) * 0.35);
+    const padded = makeReplicatePaddedCanvas(srcCanvas, pad, pad, pad, pad);
+    const resPad = await runDetectorPass(padded);
+    const remap = (arr, minSz) =>
+      arr
+        .map((d) => {
+          const x1 = clamp(d.bbox[0] - pad, 0, w);
+          const y1 = clamp(d.bbox[1] - pad, 0, h);
+          const x2 = clamp(d.bbox[2] - pad, 0, w);
+          const y2 = clamp(d.bbox[3] - pad, 0, h);
+          return { ...d, bbox: [x1, y1, x2, y2], center: [0.5 * (x1 + x2), 0.5 * (y1 + y2)], size: [x2 - x1, y2 - y1] };
+        })
+        .filter((d) => d.size[0] >= minSz && d.size[1] >= minSz);
+
+    const pHands = remap(resPad.hands, 16);
+    if (pHands.length > 0) hands = pHands;
+    if (devices.length === 0) devices = remap(resPad.devices, 18);
+  }
+
+  if (hands.length === 2) {
+    const dist = Math.hypot(hands[0].center[0] - hands[1].center[0], hands[0].center[1] - hands[1].center[1]);
+    const minSpan = Math.min(Math.max(...hands[0].size), Math.max(...hands[1].size));
+    if (dist < 0.34 * minSpan) {
+      hands = [hands[0].score >= hands[1].score ? hands[0] : hands[1]];
+    }
+  }
+  hands.sort((a, b) => a.center[0] - b.center[0]);
+  return { hands, devices };
+}
+
+/**
+ * Exact mirror of Python extract_hand_context_crop (1.80x square crop with BORDER_REPLICATE).
+ */
+function extractHandContextCropCanvas(srcCanvas, handBbox, outSize = POSE_IMG_SIZE, expand = CROP_EXPAND) {
+  const [x1, y1, x2, y2] = handBbox;
+  const cx = 0.5 * (x1 + x2);
+  const cy = 0.5 * (y1 + y2);
+  const side = Math.max(x2 - x1, y2 - y1, 16.0) * expand;
+  const half = 0.5 * side;
+  const x0 = cx - half;
+  const y0 = cy - half;
+
+  const w = srcCanvas.width;
+  const h = srcCanvas.height;
+  const padL = Math.max(0, Math.ceil(-x0));
+  const padT = Math.max(0, Math.ceil(-y0));
+  const padR = Math.max(0, Math.ceil(x0 + side - w));
+  const padB = Math.max(0, Math.ceil(y0 + side - h));
+
+  const workCanvas = (padL > 0 || padT > 0 || padR > 0 || padB > 0)
+    ? makeReplicatePaddedCanvas(srcCanvas, padL, padT, padR, padB)
+    : srcCanvas;
+
+  const outCanvas = document.createElement("canvas");
+  outCanvas.width = outSize;
+  outCanvas.height = outSize;
+  const ctx = outCanvas.getContext("2d", { willReadFrequently: true });
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = "medium";
+  ctx.drawImage(workCanvas, x0 + padL, y0 + padT, side, side, 0, 0, outSize, outSize);
+
+  return { cropCanvas: outCanvas, meta: { cx, cy, side, x0, y0, outSize } };
+}
+
+async function runBiomechCrop(srcCanvas, handBbox, detScore) {
+  const { cropCanvas, meta } = extractHandContextCropCanvas(srcCanvas, handBbox);
+  const tensor = canvasToImageNetTensor(cropCanvas, POSE_IMG_SIZE);
+  const outs = await biomechSession.run({ [biomechSession.inputNames[0]]: tensor });
+  const names = biomechSession.outputNames;
+
+  // Outputs: [scores (6), muscle_mvc (6), joint_strain (21), joints_2d (21,2), joints_3d (21,3), hand_meta (2)]
+  const scoresVis = Array.from(outs[names[0]].data);
+  const mvcVis = Array.from(outs[names[1]].data);
+  const strainVis = Array.from(outs[names[2]].data);
+  const j2dRaw = outs[names[3]].data;
+  const metaRaw = outs[names[5]].data;
+
+  const uvOrig = [];
+  for (let i = 0; i < 21; i++) {
+    uvOrig.push([
+      meta.x0 + j2dRaw[i * 2] * meta.side,
+      meta.y0 + j2dRaw[i * 2 + 1] * meta.side,
+    ]);
+  }
 
   return {
-    box,
-    anatomical_hand: mpHand ? mpHand.anatomical_hand : "right",
-    scores,
-    joint_strain: strain,
-    joints_2d_orig: mpHand ? mpHand.uv : null,
-    hand_presence: Math.round(presence * 1000) / 1000,
-    top3: indexedStrain.slice(0, 3),
+    box: handBbox.map((v) => Math.round(v)),
+    detScore,
+    scoresVis,
+    mvcVis,
+    strainVis,
+    uvOrig,
+    handPresence: Number(metaRaw[0]),
+    isRightProb: Number(metaRaw[1]),
+    anatomical_hand: Number(metaRaw[1]) >= 0.5 ? "right" : "left",
   };
+}
+
+function matchDeviceGeometry(uvOrig, devices) {
+  if (!devices || devices.length === 0) return null;
+  const palmIds = [0, 5, 9, 13, 17];
+  let gx = 0, gy = 0;
+  for (const idx of palmIds) {
+    gx += uvOrig[idx][0];
+    gy += uvOrig[idx][1];
+  }
+  gx /= palmIds.length;
+  gy /= palmIds.length;
+
+  const xs = uvOrig.map((p) => p[0]);
+  const ys = uvOrig.map((p) => p[1]);
+  const handSpan = Math.max(Math.max(...xs) - Math.min(...xs), Math.max(...ys) - Math.min(...ys), 24.0);
+
+  let bestDev = null;
+  let bestDist = Infinity;
+  for (const dev of devices) {
+    const [x1, y1, x2, y2] = dev.bbox;
+    const dw = Math.max(1, x2 - x1), dh = Math.max(1, y2 - y1);
+    const dxOut = Math.max(x1 - gx, 0, gx - x2);
+    const dyOut = Math.max(y1 - gy, 0, gy - y2);
+    const dBox = Math.hypot(dxOut, dyOut);
+    if (dBox <= 0.50 * Math.max(dw, dh) && dBox < bestDist) {
+      bestDist = dBox;
+      bestDev = dev;
+    }
+  }
+  if (!bestDev) return null;
+
+  const [x1, y1, x2, y2] = bestDev.bbox;
+  const dw = Math.max(1, x2 - x1), dh = Math.max(1, y2 - y1);
+  const pcx = 0.5 * (x1 + x2), pcy = 0.5 * (y1 + y2);
+
+  let isLandscape, overhangRatio, widthRatio, aspectRatio;
+  if (dw > dh * 1.15) {
+    const latOh = Math.abs(pcx - gx) / dw;
+    const vertOh = (gy - pcy) / dh;
+    if (latOh >= Math.abs(vertOh) * 0.72) {
+      isLandscape = true;
+      overhangRatio = latOh;
+      widthRatio = clamp((dh / handSpan) * 0.80, 0.62, 1.35);
+      aspectRatio = clamp(dw / dh, 1.25, 2.50);
+    } else {
+      isLandscape = false;
+      overhangRatio = vertOh * 0.85;
+      widthRatio = clamp(Math.max(1.08, (dw / handSpan) * 0.65), 0.85, 1.55);
+      aspectRatio = clamp(dw / dh, 1.25, 2.50);
+    }
+  } else {
+    isLandscape = false;
+    overhangRatio = (gy - pcy) / dh;
+    widthRatio = clamp((dw / handSpan) * 0.78, 0.68, 1.38);
+    aspectRatio = clamp(dh / dw, 1.25, 2.50);
+  }
+  return { device: bestDev, pcx, pcy, dw, dh, gx, gy, isLandscape, overhangRatio, widthRatio, aspectRatio };
+}
+
+function evaluateStateAtMass(srcCanvas, rawHands, devices, massG, comShiftRatio) {
+  const w = srcCanvas.width;
+  const h = srcCanvas.height;
+
+  let bilat = 0.0;
+  if (rawHands.length === 2) {
+    const dx = Math.abs(rawHands[0].uvOrig[9][0] - rawHands[1].uvOrig[9][0]) / Math.max(w, 1);
+    const dy = Math.abs(rawHands[0].uvOrig[9][1] - rawHands[1].uvOrig[9][1]) / Math.max(h, 1);
+    bilat = clamp((Math.hypot(dx, dy) - 0.06) / 0.16, 0.35, 1.0);
+  }
+
+  let comOverlay = null;
+  const solvedHands = rawHands.map((rh) => {
+    const geom = matchDeviceGeometry(rh.uvOrig, devices);
+    let mech, refMech;
+    if (geom) {
+      mech = solveDeviceComMechanics({
+        overhangRatio: geom.overhangRatio,
+        widthRatio: geom.widthRatio,
+        isLandscape: geom.isLandscape,
+        massG,
+        comShiftRatio,
+        aspectRatio: geom.aspectRatio,
+        bilateralSupport: bilat,
+      });
+      refMech = solveDeviceComMechanics({
+        overhangRatio: geom.overhangRatio,
+        widthRatio: geom.widthRatio,
+        isLandscape: geom.isLandscape,
+        massG: DEFAULT_DEVICE_MASS_G,
+        comShiftRatio: 0.0,
+        aspectRatio: geom.aspectRatio,
+        bilateralSupport: bilat,
+      });
+      if (rawHands.length === 1) {
+        const shiftX = geom.isLandscape ? comShiftRatio * geom.dw : 0;
+        const shiftY = geom.isLandscape ? 0 : -comShiftRatio * geom.dh;
+        comOverlay = {
+          device: geom.device,
+          drawLever: true,
+          deviceCenter: [geom.pcx + shiftX, geom.pcy + shiftY],
+          palmCenter: [geom.gx, geom.gy],
+        };
+      }
+    } else {
+      mech = solveVisualFallbackMechanics(rh.scoresVis[5], massG, bilat);
+      refMech = solveVisualFallbackMechanics(rh.scoresVis[5], DEFAULT_DEVICE_MASS_G, bilat);
+    }
+
+    // Separate baseline postural recruitment from mass-dependent MyoHand 39-muscle recruitment
+    const postureMvc = rh.mvcVis.map((v, i) => Math.max(0.0, v - 0.85 * refMech.deviceGroupMvc[i]));
+    const mvc = MUSCLE_GROUP_META.map((_, i) =>
+      round1(clamp(0.55 * postureMvc[i] + 0.95 * mech.deviceGroupMvc[i], 0.0, 100.0))
+    );
+    const peakMvcPct = round1(Math.max(mech.devicePeakMvcPct, ...mvc));
+
+    const strain = rh.strainVis.slice();
+    const torqueStrain = clamp(mech.tippingTorqueNm / 0.11, 0, 1);
+    strain[0] = Math.max(strain[0], 0.85 * torqueStrain);
+    strain[17] = Math.max(strain[17], 0.75 * torqueStrain);
+    strain[20] = Math.max(strain[20], 0.70 * torqueStrain);
+    const maxJointStrain = Math.max(...strain);
+
+    const risk = assessDiscomfortRisk({
+      peakMvcPct,
+      tippingTorqueNm: mech.tippingTorqueNm,
+      requiredGripForceN: mech.requiredGripForceN,
+      maxJointStrain,
+      groupMvc: mvc,
+    });
+
+    const indexed = strain.map((v, i) => ({ name: JOINT_NAMES[i], val: v })).sort((a, b) => b.val - a.val);
+    return {
+      ...rh,
+      mvc,
+      mechanics: { ...mech, peakMvcPct },
+      risk,
+      maxJointStrain,
+      joint_strain: strain,
+      joints_2d_orig: rh.uvOrig,
+      top3: indexed.slice(0, 3),
+    };
+  });
+
+  if (solvedHands.length === 2 && devices.length > 0) {
+    comOverlay = { device: devices[0], drawLever: false };
+  }
+
+  if (solvedHands.length === 1) {
+    const sh = solvedHands[0];
+    return {
+      solvedHands,
+      comOverlay,
+      mvc: sh.mvc,
+      mechanics: sh.mechanics,
+      risk: sh.risk,
+      top3: sh.top3,
+      comSource: `${massG}g · ${comOverlay ? "Device CoM" : "MyoHand QP"}`,
+    };
+  }
+
+  const mergedMvc = MUSCLE_GROUP_META.map((_, i) => round1(Math.max(solvedHands[0].mvc[i], solvedHands[1].mvc[i])));
+  const mergedMech = {
+    tippingTorqueNm: Math.max(solvedHands[0].mechanics.tippingTorqueNm, solvedHands[1].mechanics.tippingTorqueNm),
+    leverArmMm: Math.max(solvedHands[0].mechanics.leverArmMm, solvedHands[1].mechanics.leverArmMm),
+    requiredGripForceN: solvedHands[0].mechanics.requiredGripForceN + solvedHands[1].mechanics.requiredGripForceN,
+    peakMvcPct: round1(Math.max(solvedHands[0].mechanics.peakMvcPct, solvedHands[1].mechanics.peakMvcPct)),
+  };
+  const maxJoint = Math.max(solvedHands[0].maxJointStrain, solvedHands[1].maxJointStrain);
+  const mergedRisk = assessDiscomfortRisk({
+    peakMvcPct: mergedMech.peakMvcPct,
+    tippingTorqueNm: mergedMech.tippingTorqueNm,
+    requiredGripForceN: mergedMech.requiredGripForceN,
+    maxJointStrain: maxJoint,
+    groupMvc: mergedMvc,
+  });
+
+  const allJoints = [];
+  for (const sh of solvedHands) {
+    const pref = sh.anatomical_hand === "left" ? "L:" : "R:";
+    for (let i = 0; i < 21; i++) allJoints.push({ name: `${pref}${JOINT_NAMES[i]}`, val: sh.joint_strain[i] });
+  }
+  allJoints.sort((a, b) => b.val - a.val);
+
+  return {
+    solvedHands,
+    comOverlay,
+    mvc: mergedMvc,
+    mechanics: mergedMech,
+    risk: mergedRisk,
+    top3: allJoints.slice(0, 3),
+    comSource: `${massG}g · Bilateral CoM`,
+  };
+}
+
+function updateMassThresholdBar(sweep, currentMassG, currentRisk) {
+  const { minMassG, maxMassG, sustainedLimitG, discomfortOnsetG } = sweep;
+  const span = maxMassG - minMassG;
+  const pct = (g) => clamp(((g - minMassG) / span) * 100, 0, 100);
+
+  const gEnd = sustainedLimitG === null ? 0 : pct(sustainedLimitG);
+  const aEnd = discomfortOnsetG === null ? 100 : Math.max(gEnd, pct(discomfortOnsetG));
+
+  massZoneTrack.style.background = `linear-gradient(to right, #22c55e 0%, #22c55e ${gEnd.toFixed(1)}%, #f59e0b ${gEnd.toFixed(1)}%, #f59e0b ${aEnd.toFixed(1)}%, #ef4444 ${aEnd.toFixed(1)}%, #ef4444 100%)`;
+
+  massVal.textContent = `${currentMassG} g`;
+  massVal.className = `phys-val mass-badge ${currentRisk.cls}`;
+
+  const safeStr = sustainedLimitG === null
+    ? "Posture already >15% MVC at 60 g"
+    : (sustainedLimitG >= maxMassG ? "Safe across 60–650 g" : `Sustained safe ≤ ${sustainedLimitG} g`);
+  const discStr = discomfortOnsetG === null
+    ? "No discomfort up to 650 g"
+    : (discomfortOnsetG <= minMassG ? "Discomfort risk from 60 g+" : `Discomfort onset ≥ ${discomfortOnsetG} g`);
+  massBudgetSummary.textContent = `${safeStr} · ${discStr}`;
+
+  massPresets.querySelectorAll(".preset-chip").forEach((btn) => {
+    btn.classList.toggle("active", Number(btn.dataset.mass) === Number(currentMassG));
+  });
+}
+
+/**
+ * Re-solve Newtonian device torque + 39-muscle MyoHand %MVC + mass discomfort bar at 60 FPS!
+ */
+function solveAndRenderFromState() {
+  if (!cachedEvalState) return;
+  const { srcCanvas, rawHands, devices, elapsedMs } = cachedEvalState;
+  const massG = Number(massSlider.value || DEFAULT_DEVICE_MASS_G);
+  const comShiftPct = Number(comSlider.value || 0);
+  const comShiftRatio = comShiftPct / 100.0;
+
+  if (rawHands.length === 0) {
+    const comOverlay = devices.length > 0 ? { device: devices[0], drawLever: false, occluded: false } : null;
+    drawOverlay(srcCanvas, [], comOverlay, false);
+    massZoneTrack.style.background = "#e5e5e0";
+    massBudgetSummary.textContent = "Upload a valid hand grasp to compute mass budget";
+    massVal.textContent = `${massG} g`;
+    massVal.className = "phys-val mass-badge";
+    const reason = devices.length > 0
+      ? "Standalone handheld device detected without a visible supporting human hand."
+      : "No hand or handheld device detected. Please upload a photo showing one or both hands holding a device.";
+    renderReport({ valid: false, statusText: reason, elapsedMs });
+    return;
+  }
+
+  // Cache 60-point mass sweep per CoM shift so dragging the mass slider stays < 0.3 ms (120+ FPS)!
+  if (!cachedEvalState.sweepCache) cachedEvalState.sweepCache = new Map();
+  let sweep = cachedEvalState.sweepCache.get(comShiftPct);
+  if (!sweep) {
+    sweep = sweepMassThresholds(
+      (m) => evaluateStateAtMass(srcCanvas, rawHands, devices, m, comShiftRatio).risk,
+      60, 650, 10
+    );
+    cachedEvalState.sweepCache.set(comShiftPct, sweep);
+  }
+  const cur = evaluateStateAtMass(srcCanvas, rawHands, devices, massG, comShiftRatio);
+  updateMassThresholdBar(sweep, massG, cur.risk);
+  drawOverlay(srcCanvas, cur.solvedHands, cur.comOverlay, true);
+
+  const statusText = cur.solvedHands.length === 2
+    ? `Dual-hand Pure-ONNX SimCC (42 joints, bilateral MyoHand QP, ${massG}g)`
+    : `Pure-ONNX SimCC (${cur.solvedHands[0].anatomical_hand} hand, det=${cur.solvedHands[0].detScore.toFixed(2)}, pres=${cur.solvedHands[0].handPresence.toFixed(2)}) · τ=${cur.mechanics.tippingTorqueNm.toFixed(3)} N·m (${massG}g)`;
+
+  renderReport({
+    valid: true,
+    numHands: cur.solvedHands.length,
+    skeletonVisible: true,
+    comSource: cur.comSource,
+    mvc: cur.mvc,
+    mechanics: cur.mechanics,
+    risk: cur.risk,
+    sweep,
+    massG,
+    hands: cur.solvedHands,
+    top3: cur.top3,
+    statusText,
+    elapsedMs,
+  });
 }
 
 function drawDeviceCom(ctx, comOverlay, scale) {
-  const [dx1, dy1, dx2, dy2] = comOverlay.device.box;
+  const [dx1, dy1, dx2, dy2] = comOverlay.device.bbox;
   ctx.save();
-  ctx.strokeStyle = "#38bdf8";
-  ctx.lineWidth = Math.max(1.5, 2.0 * scale);
+  ctx.strokeStyle = "#0284c7";
+  ctx.lineWidth = Math.max(1.6, 2.1 * scale);
   ctx.setLineDash([Math.max(8, 10 * scale), Math.max(6, 7 * scale)]);
   ctx.strokeRect(dx1, dy1, dx2 - dx1, dy2 - dy1);
   ctx.setLineDash([]);
@@ -700,7 +917,6 @@ function drawOverlay(srcCanvas, handResults, comOverlay, skeletonVisible) {
   const w = srcCanvas.width;
   const h = srcCanvas.height;
 
-  // Preserve raw source for "Hold for original" comparison
   lastRawCanvas = document.createElement("canvas");
   lastRawCanvas.width = w;
   lastRawCanvas.height = h;
@@ -708,7 +924,6 @@ function drawOverlay(srcCanvas, handResults, comOverlay, skeletonVisible) {
 
   overlayCanvas.width = w;
   overlayCanvas.height = h;
-  overlayCanvas.classList.add("active");
   compareTag.classList.add("hidden");
 
   const ctx = overlayCanvas.getContext("2d");
@@ -725,7 +940,7 @@ function drawOverlay(srcCanvas, handResults, comOverlay, skeletonVisible) {
         ctx.lineWidth = Math.max(1.4, 1.6 * scale);
         ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
 
-        const tag = `${hr.anatomical_hand.toUpperCase()} ${hr.scores.overall.toFixed(1)}`;
+        const tag = `${hr.anatomical_hand.toUpperCase()} · ${Math.round(hr.mechanics.peakMvcPct)}% MVC`;
         ctx.font = `600 ${Math.round(13 * scale)}px Inter, ui-sans-serif, sans-serif`;
         const tw = ctx.measureText(tag).width;
         const ty = Math.max(6, y1 + 6);
@@ -795,35 +1010,48 @@ function renderReport(result) {
 
   refusalPanel.classList.add("hidden");
   scorePanel.classList.remove("hidden");
-  occNotice.classList.toggle("hidden", result.skeletonVisible);
 
-  const s = result.scores;
-  const lvl = comfortLevel(s.overall);
-  overallScoreEl.textContent = s.overall.toFixed(1);
-  comfortLevelEl.textContent = lvl.label;
-  comfortLevelEl.className = `level-tag ${lvl.cls}`;
-  scoreMeterFill.style.width = `${clamp(s.overall * 10, 0, 100)}%`;
-  scoreMeterFill.style.backgroundColor = lvl.color;
+  const m = result.mechanics;
+  const risk = result.risk;
+  peakHeroNumEl.textContent = m.peakMvcPct.toFixed(1);
+  riskBadgeEl.textContent = risk.badge;
+  riskBadgeEl.className = `level-tag ${risk.cls}`;
+  // Hero meter spans 0..60% MVC so the 15% Rohmert dashed line sits cleanly at 25% width
+  scoreMeterFill.style.width = `${clamp((m.peakMvcPct / 60.0) * 100, 2, 100)}%`;
+  scoreMeterFill.style.backgroundColor = risk.color;
 
-  if (!result.skeletonVisible) {
-    handCountPill.textContent = "Occluded estimate";
+  riskBannerEl.className = `risk-banner ${risk.level}`;
+  riskHeadlineEl.textContent = risk.headline;
+  if (risk.triggers.length > 0) {
+    riskTriggersEl.classList.remove("hidden");
+    riskTriggersEl.innerHTML = risk.triggers.map((t) => `<li>${t}</li>`).join("");
   } else {
-    handCountPill.textContent = result.numHands === 2 ? "2 hands · 42 joints" : "1 hand · 21 joints";
+    riskTriggersEl.classList.add("hidden");
+    riskTriggersEl.innerHTML = "";
   }
+
+  handCountPill.textContent = result.numHands === 2 ? "2 hands · 42 SimCC joints" : "1 hand · 21 SimCC joints";
   presencePill.textContent = result.comSource;
   latencyPill.textContent = `${result.elapsedMs} ms`;
 
-  subscoresList.innerHTML = SUBSCORE_META.map(({ key, label }) => {
-    const val = s[key];
-    const col = scoreColor(val);
+  torqueValEl.textContent = `${m.tippingTorqueNm.toFixed(3)} N·m`;
+  leverValEl.textContent = `${m.leverArmMm.toFixed(1)} mm`;
+  clampValEl.textContent = `${m.requiredGripForceN.toFixed(2)} N`;
+  enduranceValEl.textContent = formatEndurance(risk.enduranceMin);
+
+  // 6 Muscle Groups (%MVC) on a 0..50% visual bar scale -> 15% Rohmert line sits at 30%
+  mvcList.innerHTML = MUSCLE_GROUP_META.map((g, i) => {
+    const val = result.mvc[i] || 0;
+    const col = mvcColor(val);
     return `
       <div class="sub-item">
         <div class="sub-head">
-          <span class="sub-name">${label}</span>
-          <span class="sub-val" style="color:${col}">${val.toFixed(1)}</span>
+          <span class="sub-name">${g.label}</span>
+          <span class="sub-val" style="color:${col}">${val.toFixed(1)}%</span>
         </div>
         <div class="bar-bg">
-          <div class="bar-fg" style="width:${clamp(val * 10, 0, 100)}%;background:${col}"></div>
+          <div class="bar-fg" style="width:${clamp((val / 50.0) * 100, 2, 100)}%;background:${col}"></div>
+          <span class="rohmert-tick" style="left: 30%;" title="15% MVC Rohmert sustained limit"></span>
         </div>
       </div>`;
   }).join("");
@@ -832,27 +1060,42 @@ function renderReport(result) {
     dualTableWrap.classList.remove("hidden");
     const [h0, h1] = result.hands;
     const rows = [
-      { label: "Overall", k: "overall" },
-      ...SUBSCORE_META.map((m) => ({ label: m.label, k: m.key })),
+      {
+        label: "Peak Muscle Load",
+        l: `${h0.mechanics.peakMvcPct.toFixed(1)}%`,
+        r: `${h1.mechanics.peakMvcPct.toFixed(1)}%`,
+        c: `${m.peakMvcPct.toFixed(1)}%`,
+      },
+      {
+        label: "Tipping Torque",
+        l: `${h0.mechanics.tippingTorqueNm.toFixed(3)} N·m`,
+        r: `${h1.mechanics.tippingTorqueNm.toFixed(3)} N·m`,
+        c: `${m.tippingTorqueNm.toFixed(3)} N·m`,
+      },
+      ...MUSCLE_GROUP_META.map((g, idx) => ({
+        label: g.label.split(" (")[0],
+        l: `${(h0.mvc[idx] || 0).toFixed(1)}%`,
+        r: `${(h1.mvc[idx] || 0).toFixed(1)}%`,
+        c: `${(result.mvc[idx] || 0).toFixed(1)}%`,
+      })),
     ];
-    dualTableBody.innerHTML = rows.map(({ label, k }) => `
+    dualTableBody.innerHTML = rows.map(({ label, l, r, c }) => `
       <tr>
         <td>${label}</td>
-        <td>${h0.scores[k].toFixed(1)}</td>
-        <td>${h1.scores[k].toFixed(1)}</td>
-        <td><strong>${s[k].toFixed(1)}</strong></td>
+        <td>${l}</td>
+        <td>${r}</td>
+        <td><strong>${c}</strong></td>
       </tr>`).join("");
   } else {
     dualTableWrap.classList.add("hidden");
   }
 
   strainChips.innerHTML = result.top3.map(({ name, val }) => {
-    const cls = val >= 0.55 ? "high" : val <= 0.25 ? "low" : "mid";
-    const nice = name.replace(/_/g, " ");
-    return `<span class="chip ${cls}">${nice} &middot; ${Math.round(val * 100)}%</span>`;
+    const cls = val >= 0.58 ? "high" : val <= 0.28 ? "low" : "mid";
+    return `<span class="chip ${cls}">${name.replace(/_/g, " ")} &middot; ${Math.round(val * 100)}%</span>`;
   }).join("");
 
-  adviceList.innerHTML = generateAdvice(s).map((line) => `<li>${line}</li>`).join("");
+  adviceList.innerHTML = generateAdvice(result.mvc, m, risk, result.sweep, result.massG).map((line) => `<li>${line}</li>`).join("");
 }
 
 function submitImage(imgEl, exampleFile = null) {
@@ -872,7 +1115,7 @@ async function runEvaluation(imgEl) {
   isEvaluating = true;
   currentSourceImg = imgEl;
   if (!workspaceView.classList.contains("hidden")) {
-    detectStrip.textContent = "Analyzing...";
+    detectStrip.textContent = "Solving pure-ONNX SimCC pose & MyoHand equilibrium...";
   } else {
     landingEvalCover.classList.remove("hidden");
   }
@@ -894,130 +1137,27 @@ async function runEvaluation(imgEl) {
     }
     sCtx.drawImage(imgEl, 0, 0, w, h);
 
-    const mpHands = detectHandsRobust(srcCanvas);
-    const devices = detectDevices(srcCanvas);
+    const { hands: detHands, devices } = await detectHandsAndDevices(srcCanvas);
 
-    const handResults = [];
-    const notes = [];
-    let comOverlay = null;
-    let skeletonVisible = true;
-    let comSource = "Visual CoM";
-
-    if (mpHands.length >= 2) {
-      const [h0, h1] = mpHands;
-      for (const [cur, oth] of [[h0, h1], [h1, h0]]) {
-        const box = computeHandCropBox(cur, w, h, oth);
-        handResults.push(await evaluateSingleRoi(srcCanvas, box, cur));
+    // Double-gated verification through Stage-2 yoho_biomech.onnx
+    const verifiedHands = [];
+    for (const dh of detHands) {
+      const cand = await runBiomechCrop(srcCanvas, dh.bbox, dh.score);
+      if (cand.handPresence >= STAGE2_PRESENCE_THRESH && (dh.score * cand.handPresence) >= 0.20) {
+        verifiedHands.push(cand);
       }
-      notes.push(
-        `Dual-hand grasp (${handResults[0].anatomical_hand} + ${handResults[1].anatomical_hand}, 42 joints, MediaPipe 2D + YOHO)`
-      );
-      comSource = "Bilateral CoM";
-      if (devices.length > 0) comOverlay = { device: devices[0], drawLever: false };
-    } else if (mpHands.length === 1) {
-      const mh = mpHands[0];
-      const offset = Math.max(Math.abs(mh.center_norm[0] - 0.5), Math.abs(mh.center_norm[1] - 0.5));
-      let box, cropNote;
-      if (mh.rel_span < 0.34 || offset > 0.22) {
-        box = computeHandCropBox(mh, w, h, null, 2.75);
-        cropNote = `Smart wide crop (${mh.anatomical_hand} hand, span ${Math.round(mh.rel_span * 100)}%)`;
-      } else {
-        box = [0, 0, w, h];
-        cropNote = `Single-hand (${mh.anatomical_hand} hand, conf ${mh.conf.toFixed(2)})`;
-      }
-      const r = await evaluateSingleRoi(srcCanvas, box, mh);
-      const phys = matchDeviceAndPhysicalCom(mh.uv, mh.span, devices);
-      if (phys) {
-        const blendedCom = round1(clamp(0.65 * phys.physCom + 0.35 * r.scores.com_balance, 0, 10));
-        r.scores.com_balance = blendedCom;
-        r.scores.overall = round1(
-          combineOverallComfort(
-            r.scores.thumb, r.scores.finger_posture, r.scores.splay_synergy, r.scores.grip_arch, blendedCom
-          )
-        );
-        comOverlay = { ...phys, drawLever: true };
-        comSource = "Device CoM";
-        notes.push(`${cropNote} | Device CoM grounded (${phys.device.label} ${phys.device.score.toFixed(2)})`);
-      } else {
-        notes.push(`${cropNote} | Visual CoM (no phone box detected)`);
-      }
-      handResults.push(r);
-    } else if (devices.length > 0) {
-      const dev = devices[0];
-      const [dx1, dy1, dx2, dy2] = dev.box;
-      const dcx = 0.5 * (dx1 + dx2), dcy = 0.5 * (dy1 + dy2);
-      const side = Math.max(dx2 - dx1, dy2 - dy1) * 1.65;
-      const rx1 = Math.max(0, Math.round(dcx - side * 0.5));
-      const ry1 = Math.max(0, Math.round(dcy - side * 0.5));
-      const rx2 = Math.min(w, Math.round(dcx + side * 0.5));
-      const ry2 = Math.min(h, Math.round(dcy + side * 0.5));
-      const box = (rx2 - rx1 >= 32 && ry2 - ry1 >= 32) ? [rx1, ry1, rx2, ry2] : [0, 0, w, h];
-      const rOcc = await evaluateSingleRoi(srcCanvas, box, null);
-      comOverlay = { device: dev, drawLever: false, occluded: rOcc.hand_presence >= OCCLUDED_PRESENCE_THRESHOLD };
-      if (rOcc.hand_presence >= OCCLUDED_PRESENCE_THRESHOLD) {
-        skeletonVisible = false;
-        handResults.push(rOcc);
-        notes.push(
-          `Occluded grasp estimate (${dev.label} detected, presence=${rOcc.hand_presence.toFixed(2)}) — 2D skeleton hidden`
-        );
-      } else {
-        notes.push(
-          `Standalone ${dev.label} detected without a visible supporting hand (presence=${rOcc.hand_presence.toFixed(2)} < ${OCCLUDED_PRESENCE_THRESHOLD}).`
-        );
-      }
-    } else {
-      notes.push("No hand or handheld device detected. Please upload a photo of one or both hands holding a device.");
     }
+    if (verifiedHands.length === 2 && verifiedHands[0].anatomical_hand === verifiedHands[1].anatomical_hand) {
+      verifiedHands[0].anatomical_hand = "left";
+      verifiedHands[1].anatomical_hand = "right";
+    }
+
+    // Strictly require a verified Stage-1 + Stage-2 human hand (prevents false positives on standalone desk phones)
+    const occludedHand = null;
 
     const elapsedMs = Math.round(performance.now() - t0);
-    drawOverlay(srcCanvas, handResults, comOverlay, skeletonVisible);
-
-    if (handResults.length === 0) {
-      renderReport({ valid: false, statusText: notes.join(" | "), elapsedMs });
-      return;
-    }
-
-    if (handResults.length === 1) {
-      const hr = handResults[0];
-      renderReport({
-        valid: true,
-        numHands: 1,
-        skeletonVisible,
-        comSource,
-        scores: hr.scores,
-        hands: handResults,
-        top3: hr.top3,
-        statusText: notes.join(" | "),
-        elapsedMs,
-      });
-      return;
-    }
-
-    const palmCenters = handResults.map((hr) => [
-      hr.joints_2d_orig[9][0] / Math.max(w, 1),
-      hr.joints_2d_orig[9][1] / Math.max(h, 1),
-    ]);
-    const mergedScores = combineDualHandErgonomics(handResults.map((hr) => hr.scores), palmCenters);
-    const allJoints = [];
-    for (const hr of handResults) {
-      const pref = hr.anatomical_hand === "left" ? "L:" : "R:";
-      for (let i = 0; i < 21; i++) {
-        allJoints.push({ name: `${pref}${JOINT_NAMES[i]}`, val: hr.joint_strain[i] });
-      }
-    }
-    allJoints.sort((a, b) => b.val - a.val);
-
-    renderReport({
-      valid: true,
-      numHands: 2,
-      skeletonVisible: true,
-      comSource,
-      scores: mergedScores,
-      hands: handResults,
-      top3: allJoints.slice(0, 3),
-      statusText: notes.join(" | "),
-      elapsedMs,
-    });
+    cachedEvalState = { srcCanvas, rawHands: verifiedHands, devices, occludedHand, elapsedMs };
+    solveAndRenderFromState();
   } catch (err) {
     console.error("[YOHO] Inference error:", err);
     landingEvalCover.classList.add("hidden");
@@ -1026,6 +1166,24 @@ async function runEvaluation(imgEl) {
     isEvaluating = false;
   }
 }
+
+// Live physical sliders & mass preset buttons -> 60 FPS instant MyoHand 39-muscle re-solve!
+massSlider.addEventListener("input", () => {
+  massVal.textContent = `${massSlider.value} g`;
+  solveAndRenderFromState();
+});
+massPresets.addEventListener("click", (ev) => {
+  const btn = ev.target.closest(".preset-chip");
+  if (!btn) return;
+  massSlider.value = btn.dataset.mass;
+  massVal.textContent = `${massSlider.value} g`;
+  solveAndRenderFromState();
+});
+comSlider.addEventListener("input", () => {
+  const v = Number(comSlider.value);
+  comVal.textContent = v === 0 ? "0% (uniform)" : (v > 0 ? `+${v}% (top-heavy)` : `${v}% (bottom)`);
+  solveAndRenderFromState();
+});
 
 function loadImageFromUrl(url) {
   return new Promise((resolve, reject) => {
@@ -1059,7 +1217,6 @@ function populateExamples() {
       const img = await loadImageFromUrl(item.file);
       submitImage(img, item.file);
     };
-
     const card = document.createElement("button");
     card.type = "button";
     card.className = "ex-card";
@@ -1079,59 +1236,33 @@ function populateExamples() {
 }
 
 function wireDropTarget(el) {
-  el.addEventListener("dragover", (e) => {
-    e.preventDefault();
-    el.classList.add("drag-over");
-  });
+  el.addEventListener("dragover", (e) => { e.preventDefault(); el.classList.add("drag-over"); });
   el.addEventListener("dragleave", () => el.classList.remove("drag-over"));
   el.addEventListener("drop", (e) => {
     e.preventDefault();
     el.classList.remove("drag-over");
-    if (e.dataTransfer.files && e.dataTransfer.files[0]) {
-      handleFile(e.dataTransfer.files[0]);
-    }
+    if (e.dataTransfer.files && e.dataTransfer.files[0]) handleFile(e.dataTransfer.files[0]);
   });
 }
 
-// File pickers & dropzones
-fileInput.addEventListener("change", (e) => {
-  handleFile(e.target.files[0]);
-  fileInput.value = "";
-});
-cameraInput.addEventListener("change", (e) => {
-  handleFile(e.target.files[0]);
-  cameraInput.value = "";
-});
-dropZone.addEventListener("click", (e) => {
-  if (e.target.closest("#landingCameraBtn")) return;
-  fileInput.click();
-});
+fileInput.addEventListener("change", (e) => { handleFile(e.target.files[0]); fileInput.value = ""; });
+cameraInput.addEventListener("change", (e) => { handleFile(e.target.files[0]); cameraInput.value = ""; });
+dropZone.addEventListener("click", (e) => { if (!e.target.closest("#landingCameraBtn")) fileInput.click(); });
 dropZone.addEventListener("keydown", (e) => {
-  if (e.key === "Enter" || e.key === " ") {
-    e.preventDefault();
-    fileInput.click();
-  }
+  if (e.key === "Enter" || e.key === " ") { e.preventDefault(); fileInput.click(); }
 });
-landingCameraBtn.addEventListener("click", (e) => {
-  e.stopPropagation();
-  cameraInput.click();
-});
+landingCameraBtn.addEventListener("click", (e) => { e.stopPropagation(); cameraInput.click(); });
 wireDropTarget(dropZone);
 wireDropTarget(wsDropZone);
 
-// Clipboard paste (Ctrl+V / Cmd+V)
 window.addEventListener("paste", (e) => {
   const items = e.clipboardData && e.clipboardData.items;
   if (!items) return;
   for (const it of items) {
-    if (it.type.startsWith("image/")) {
-      handleFile(it.getAsFile());
-      break;
-    }
+    if (it.type.startsWith("image/")) { handleFile(it.getAsFile()); break; }
   }
 });
 
-// Workspace toolbar actions
 backBtn.addEventListener("click", () => {
   workspaceView.classList.add("hidden");
   landingView.classList.remove("hidden");
@@ -1147,8 +1278,7 @@ mirrorBtn.addEventListener("click", () => {
 
 function showOriginal(on) {
   if (!lastRawCanvas || !lastAnnotatedCanvas) return;
-  const ctx = overlayCanvas.getContext("2d");
-  ctx.drawImage(on ? lastRawCanvas : lastAnnotatedCanvas, 0, 0);
+  overlayCanvas.getContext("2d").drawImage(on ? lastRawCanvas : lastAnnotatedCanvas, 0, 0);
   compareTag.classList.toggle("hidden", !on);
 }
 compareBtn.addEventListener("pointerdown", () => showOriginal(true));
@@ -1159,7 +1289,7 @@ compareBtn.addEventListener("pointercancel", () => showOriginal(false));
 saveBtn.addEventListener("click", () => {
   if (!lastAnnotatedCanvas) return;
   const a = document.createElement("a");
-  a.download = "yoho-ergonomics.png";
+  a.download = "yoho-musculoskeletal.png";
   a.href = lastAnnotatedCanvas.toDataURL("image/png");
   a.click();
 });
@@ -1167,5 +1297,5 @@ saveBtn.addEventListener("click", () => {
 populateExamples();
 initAllModels().catch((err) => {
   console.error("[YOHO] Boot error:", err);
-  setStatus("error", `Failed to load YOHO bundle: ${err.message || err}`);
+  setStatus("error", `Failed to load YOHO Pure-ONNX bundle: ${err.message || err}`);
 });
