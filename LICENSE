@@ -26,7 +26,7 @@ DATASET & PRETRAINED WEIGHTS NOTICE
 All source code in this repository is licensed under the MIT License above.
 
 YOHO v1.0 pretrained model weights (`yoho_det.onnx`, `yoho_biomech.onnx`) and
-archived checkpoints (`yoho_v0_4.onnx`, `yoho_v0_3.onnx`) were trained on
+archived checkpoint (`yoho_v0_3.onnx`) were trained on
 academic research datasets whose terms restrict downstream weights:
 - FreiHAND (Zimmermann et al., ICCV 2019, University of Freiburg):
   strictly research and non-commercial use only.

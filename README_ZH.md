@@ -1,10 +1,10 @@
 # YOHO — You Only Hold Once
 
-**100% 纯 ONNX 肌肉骨骼握持人因评估器（彻底移除 MediaPipe · 23 自由度 × 39 肌肉 MyoHand 静力学求解 · 512-Bin SimCC · 支持本地 CPU 与浏览器 WASM 实时运行）**
+**100% 纯 ONNX 肌肉骨骼握持人因评估器（彻底移除 MediaPipe · 23 自由度 × 39 肌肉 MyoHand 静力学求解 · 512-Bin SimCC · 支持本地 CPU 与浏览器 WebGPU/WASM 实时摄像头推理）**
 
 [![License: MIT Code](https://img.shields.io/badge/Code%20License-MIT-blue.svg)](LICENSE)
 [![Weights: Research Only](https://img.shields.io/badge/Weights-Research%20%2F%20Non--Commercial-orange.svg)](LICENSE)
-[![Live Browser Demo](https://img.shields.io/badge/%F0%9F%A4%97%20Live%20Demo-Pure--ONNX%20WASM-blue.svg)](https://huggingface.co/spaces/feedseawave/YOHO)
+[![Live Browser Demo](https://img.shields.io/badge/%F0%9F%A4%97%20Live%20Demo-Pure--ONNX%20WebGPU%20%2F%20WASM-blue.svg)](https://huggingface.co/spaces/feedseawave/YOHO)
 [![Hugging Face Model](https://img.shields.io/badge/%F0%9F%A4%97%20Model-feedseawave%2FYOHO-yellow.svg)](https://huggingface.co/feedseawave/YOHO)
 [![Zero MediaPipe](https://img.shields.io/badge/Runtime-100%25%20Pure%20ONNX%20(Zero%20MediaPipe)-brightgreen.svg)](#系统架构100-纯-onnx零-mediapipe)
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/feedseawave/YOHO/blob/main/colab_train_and_demo.ipynb)
@@ -19,7 +19,7 @@
 
 **YOHO (You Only Hold Once) v1.0** 是一款面向 **人因工程（Human Factors & Ergonomics）、工业设计与硬件 UX 团队** 的纯视觉（非大模型）握持舒适度与肌肉骨骼负荷评估系统。仅需**单张 RGB 照片**，即可输出**单手（21 关节）或双手（42 关节）**的亚像素骨架、牛顿刚体倾覆力矩（`N·m`）、6 大手部解剖肌群的静力募集度（`%MVC`）及 0–10 人因舒适度评分，并具备严格的开放世界非手与独立放置手机拒识能力。
 
-> **免安装在线体验**：直接打开 [YOHO v1.0 浏览器在线 Demo](https://huggingface.co/spaces/feedseawave/YOHO) —— 完全基于 `onnxruntime-web`（WASM）与浏览器原生 MyoHand 39 肌肉求解器，**100% 本地运行，照片绝不上传服务器**。
+> **免安装在线体验**：直接打开 [YOHO v1.0 浏览器在线 Demo](https://huggingface.co/spaces/feedseawave/YOHO) —— 完全基于 `onnxruntime-web`（**WebGPU 优先 + WASM SIMD 自动回退**）、支持 **Live Webcam 实时摄像头推理** 与右上角实时性能面板（`WebGPU/WASM · FPS · ms · 58.7 MB`），配合浏览器原生 MyoHand 39 肌肉求解器，**100% 本地运行，照片与摄像头画面绝不上传服务器**。
 
 ### YOHO v1.0 两大核心突破
 
@@ -88,7 +88,7 @@ python -m src.app
 
 首次运行将自动从 [GitHub Releases (`v1.0.0`)](https://github.com/feedseawave/YOHO/releases/tag/v1.0.0)（或自动回退至 [Hugging Face Hub](https://huggingface.co/feedseawave/YOHO)）下载 `models/yoho_det.onnx`（17.5 MB）与 `models/yoho_biomech.onnx`（41.2 MB），并在浏览器打开 `http://127.0.0.1:7860`。
 
-### 本地运行纯浏览器 WASM 演示
+### 本地运行纯浏览器 WebGPU / WASM 演示
 
 ```bash
 cd web_demo

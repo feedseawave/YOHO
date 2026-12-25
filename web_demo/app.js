@@ -15,7 +15,7 @@ import {
   solveDeviceComMechanics,
   solveVisualFallbackMechanics,
   sweepMassThresholds,
-} from "./myohand_solver.js?v=1.0.3";
+} from "./myohand_solver.js?v=1.1.0";
 
 const CACHE_NAME = "yoho-pure-onnx-v1.0";
 const IS_LOCAL = location.hostname === "127.0.0.1" || location.hostname === "localhost";
@@ -80,7 +80,17 @@ const progressTrack = document.getElementById("progressTrack");
 const progressFill = document.getElementById("progressFill");
 const fileInput = document.getElementById("fileInput");
 const cameraInput = document.getElementById("cameraInput");
+const webcamVideo = document.getElementById("webcamVideo");
 const landingCameraBtn = document.getElementById("landingCameraBtn");
+const landingLiveCamBtn = document.getElementById("landingLiveCamBtn");
+const liveCamBtn = document.getElementById("liveCamBtn");
+const liveCamBtnText = document.getElementById("liveCamBtnText");
+const liveBadge = document.getElementById("liveBadge");
+const hudBackendBtn = document.getElementById("hudBackendBtn");
+const hudBackendText = document.getElementById("hudBackendText");
+const hudFps = document.getElementById("hudFps");
+const hudMs = document.getElementById("hudMs");
+const hudSize = document.getElementById("hudSize");
 const dropZone = document.getElementById("dropZone");
 const wsDropZone = document.getElementById("wsDropZone");
 const landingExamples = document.getElementById("landingExamples");
@@ -123,15 +133,31 @@ const adviceList = document.getElementById("adviceList");
 
 let detSession = null;
 let biomechSession = null;
+let cachedDetBytes = null;
+let cachedBioBytes = null;
+let totalModelMb = 58.7;
+let webgpuSupported = false;
+let activeBackend = "wasm"; // "webgpu" | "wasm"
+let isSwitchingBackend = false;
+
 let currentSourceImg = null;
 let lastAnnotatedCanvas = null;
 let lastRawCanvas = null;
 let cachedEvalState = null; // Stores CNN outputs so mass/CoM sliders re-solve instantaneously!
 let pendingImg = null;
+let pendingLiveStart = false;
 let activeExampleFile = null;
 let isMirrored = false;
 let isEvaluating = false;
 let isReady = false;
+
+// Live Webcam real-time inference state
+let webcamStream = null;
+let isLiveWebcam = false;
+let liveRafId = null;
+let liveFrameCanvas = null;
+let emaFps = 0;
+let lastReportDomTs = 0;
 
 function clamp(v, lo, hi) {
   return Math.max(lo, Math.min(hi, v));
@@ -326,24 +352,120 @@ async function fetchAssetWithCache(urls, label, basePct, spanPct) {
   throw new Error(`Failed to fetch ${label}: ${lastErr?.message || lastErr}`);
 }
 
-async function initAllModels() {
-  ort.env.wasm.wasmPaths = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.21.0/dist/";
-  ort.env.wasm.numThreads = 1;
+function updateHud({ backend = activeBackend, ms = null, fps = null, sizeMb = totalModelMb, state = null } = {}) {
+  if (state === "loading") {
+    hudBackendBtn.className = "hud-chip hud-backend loading";
+    hudBackendText.textContent = "Loading...";
+  } else if (state === "error") {
+    hudBackendBtn.className = "hud-chip hud-backend error";
+    hudBackendText.textContent = "Error";
+  } else {
+    const toggleCls = webgpuSupported ? " toggleable" : "";
+    hudBackendBtn.className = `hud-chip hud-backend ${backend}${toggleCls}`;
+    hudBackendText.textContent = backend === "webgpu" ? "WebGPU" : "WASM";
+    hudBackendBtn.title = webgpuSupported
+      ? `Running on ${backend.toUpperCase()} — click to switch to ${backend === "webgpu" ? "WASM" : "WebGPU"}`
+      : "Running on WebAssembly SIMD (WebGPU adapter unavailable in this browser)";
+  }
+  if (ms !== null) {
+    hudMs.textContent = `${Math.round(ms)} ms`;
+  }
+  if (fps !== null) {
+    hudFps.textContent = `${fps >= 100 ? Math.round(fps) : fps.toFixed(1)} FPS`;
+  }
+  if (sizeMb) {
+    hudSize.textContent = `${sizeMb.toFixed(1)} MB`;
+  }
+}
 
-  const detBytes = await fetchAssetWithCache(ASSET_URLS.det, "YOHO Detector ONNX (1/2)", 2, 28);
-  const bioBytes = await fetchAssetWithCache(ASSET_URLS.biomech, "YOHO SimCC+MyoHand ONNX (2/2)", 30, 60);
+async function probeWebGpuAdapter() {
+  if (!("gpu" in navigator) || !navigator.gpu) return false;
+  try {
+    const adapter = await navigator.gpu.requestAdapter();
+    return Boolean(adapter);
+  } catch {
+    return false;
+  }
+}
 
-  setStatus("loading", "Compiling pure-ONNX WebAssembly sessions...", 92);
+async function createAndVerifySessions(targetEp) {
+  const opts = { executionProviders: [targetEp], graphOptimizationLevel: "all" };
   const [sDet, sBio] = await Promise.all([
-    ort.InferenceSession.create(detBytes, { executionProviders: ["wasm"], graphOptimizationLevel: "all" }),
-    ort.InferenceSession.create(bioBytes, { executionProviders: ["wasm"], graphOptimizationLevel: "all" }),
+    ort.InferenceSession.create(cachedDetBytes, opts),
+    ort.InferenceSession.create(cachedBioBytes, opts),
   ]);
+
+  // 1-shot numerical sanity warmup (ensures WebGPU shaders compile & emit finite values before accepting)
+  const zDet = new ort.Tensor("float32", new Float32Array(3 * DET_IMG_SIZE * DET_IMG_SIZE), [1, 3, DET_IMG_SIZE, DET_IMG_SIZE]);
+  const zBio = new ort.Tensor("float32", new Float32Array(3 * POSE_IMG_SIZE * POSE_IMG_SIZE), [1, 3, POSE_IMG_SIZE, POSE_IMG_SIZE]);
+  const rDet = await sDet.run({ [sDet.inputNames[0]]: zDet });
+  const rBio = await sBio.run({ [sBio.inputNames[0]]: zBio });
+  const d0 = rDet[sDet.outputNames[0]].data;
+  const b0 = rBio[sBio.outputNames[0]].data;
+  if (!Number.isFinite(d0[0]) || !Number.isFinite(b0[0])) {
+    throw new Error(`Non-finite output detected on ${targetEp} warmup`);
+  }
+  return [sDet, sBio];
+}
+
+async function fallbackToWasm(reason) {
+  if (activeBackend === "wasm" && detSession && biomechSession) return;
+  console.warn("[YOHO] Falling back to WASM:", reason);
+  const prevDet = detSession;
+  const prevBio = biomechSession;
+  const [sDet, sBio] = await createAndVerifySessions("wasm");
   detSession = sDet;
   biomechSession = sBio;
+  activeBackend = "wasm";
+  await Promise.allSettled([prevDet?.release?.(), prevBio?.release?.()]);
+  updateHud({ backend: "wasm" });
+}
+
+async function initAllModels() {
+  ort.env.wasm.wasmPaths = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.21.0/dist/";
+  ort.env.wasm.simd = true;
+  ort.env.wasm.numThreads = 1; // Safe without COOP/COEP headers on static HF Spaces
+  updateHud({ state: "loading" });
+
+  webgpuSupported = await probeWebGpuAdapter();
+  cachedDetBytes = await fetchAssetWithCache(ASSET_URLS.det, "YOHO Detector ONNX (1/2)", 2, 28);
+  cachedBioBytes = await fetchAssetWithCache(ASSET_URLS.biomech, "YOHO SimCC+MyoHand ONNX (2/2)", 30, 60);
+  totalModelMb = (cachedDetBytes.byteLength + cachedBioBytes.byteLength) / 1048576;
+  updateHud({ state: "loading", sizeMb: totalModelMb });
+
+  if (webgpuSupported) {
+    setStatus("loading", "Compiling Pure-ONNX WebGPU shaders...", 92);
+    try {
+      const [sDet, sBio] = await createAndVerifySessions("webgpu");
+      detSession = sDet;
+      biomechSession = sBio;
+      activeBackend = "webgpu";
+    } catch (err) {
+      console.warn("[YOHO] WebGPU session init/warmup failed; switching cleanly to WASM:", err);
+      webgpuSupported = false;
+      setStatus("loading", "WebGPU unavailable for shaders; compiling WASM SIMD...", 95);
+      const [sDet, sBio] = await createAndVerifySessions("wasm");
+      detSession = sDet;
+      biomechSession = sBio;
+      activeBackend = "wasm";
+    }
+  } else {
+    setStatus("loading", "Compiling Pure-ONNX WebAssembly SIMD sessions...", 92);
+    const [sDet, sBio] = await createAndVerifySessions("wasm");
+    detSession = sDet;
+    biomechSession = sBio;
+    activeBackend = "wasm";
+  }
 
   isReady = true;
-  setStatus("ready", "Ready · 100% Pure ONNX loaded locally (yoho_det + yoho_biomech + MyoHand 39-Muscle QP)");
-  if (pendingImg) {
+  const epLabel = activeBackend === "webgpu" ? "WebGPU" : "WASM SIMD";
+  updateHud({ backend: activeBackend, sizeMb: totalModelMb });
+  setStatus("ready", `Ready · ${epLabel} · 100% Pure ONNX (${totalModelMb.toFixed(1)} MB)`);
+
+  if (pendingLiveStart) {
+    pendingLiveStart = false;
+    await startWebcam();
+  } else if (pendingImg) {
     const next = pendingImg;
     pendingImg = null;
     await runEvaluation(next);
@@ -477,12 +599,12 @@ async function runDetectorPass(srcCanvas) {
   };
 }
 
-async function detectHandsAndDevices(srcCanvas) {
+async function detectHandsAndDevices(srcCanvas, { allowPadRetry = true } = {}) {
   const w = srcCanvas.width;
   const h = srcCanvas.height;
   let { hands, devices } = await runDetectorPass(srcCanvas);
 
-  if (hands.length === 0) {
+  if (allowPadRetry && hands.length === 0) {
     const pad = Math.round(Math.max(w, h) * 0.35);
     const padded = makeReplicatePaddedCanvas(srcCanvas, pad, pad, pad, pad);
     const resPad = await runDetectorPass(padded);
@@ -998,7 +1120,7 @@ function renderReport(result) {
   workspaceView.classList.remove("hidden");
   landingEvalCover.classList.add("hidden");
   detectStrip.textContent = result.statusText;
-  compareBtn.disabled = !result.valid;
+  compareBtn.disabled = !result.valid || isLiveWebcam;
   saveBtn.disabled = false;
 
   if (!result.valid) {
@@ -1032,7 +1154,7 @@ function renderReport(result) {
 
   handCountPill.textContent = result.numHands === 2 ? "2 hands · 42 SimCC joints" : "1 hand · 21 SimCC joints";
   presencePill.textContent = result.comSource;
-  latencyPill.textContent = `${result.elapsedMs} ms`;
+  latencyPill.textContent = `${result.elapsedMs} ms (${activeBackend === "webgpu" ? "WebGPU" : "WASM"})`;
 
   torqueValEl.textContent = `${m.tippingTorqueNm.toFixed(3)} N·m`;
   leverValEl.textContent = `${m.leverArmMm.toFixed(1)} mm`;
@@ -1099,6 +1221,7 @@ function renderReport(result) {
 }
 
 function submitImage(imgEl, exampleFile = null) {
+  stopWebcam();
   activeExampleFile = exampleFile;
   syncActiveExampleStyles();
   currentSourceImg = imgEl;
@@ -1110,18 +1233,37 @@ function submitImage(imgEl, exampleFile = null) {
   runEvaluation(imgEl);
 }
 
+async function inferCanvasPipeline(srcCanvas, { allowPadRetry = true } = {}) {
+  const t0 = performance.now();
+  const { hands: detHands, devices } = await detectHandsAndDevices(srcCanvas, { allowPadRetry });
+
+  const verifiedHands = [];
+  for (const dh of detHands) {
+    const cand = await runBiomechCrop(srcCanvas, dh.bbox, dh.score);
+    if (cand.handPresence >= STAGE2_PRESENCE_THRESH && (dh.score * cand.handPresence) >= 0.20) {
+      verifiedHands.push(cand);
+    }
+  }
+  if (verifiedHands.length === 2 && verifiedHands[0].anatomical_hand === verifiedHands[1].anatomical_hand) {
+    verifiedHands[0].anatomical_hand = "left";
+    verifiedHands[1].anatomical_hand = "right";
+  }
+
+  const elapsedMs = Math.max(1, Math.round(performance.now() - t0));
+  return { rawHands: verifiedHands, devices, elapsedMs };
+}
+
 async function runEvaluation(imgEl) {
   if (!isReady || isEvaluating) return;
   isEvaluating = true;
   currentSourceImg = imgEl;
   if (!workspaceView.classList.contains("hidden")) {
-    detectStrip.textContent = "Solving pure-ONNX SimCC pose & MyoHand equilibrium...";
+    detectStrip.textContent = `Solving Pure-ONNX (${activeBackend.toUpperCase()}) & MyoHand equilibrium...`;
   } else {
     landingEvalCover.classList.remove("hidden");
   }
 
   try {
-    const t0 = performance.now();
     const maxEdge = 1280;
     const scaleDown = Math.min(1.0, maxEdge / Math.max(imgEl.naturalWidth, imgEl.naturalHeight));
     const w = Math.max(1, Math.round(imgEl.naturalWidth * scaleDown));
@@ -1137,26 +1279,21 @@ async function runEvaluation(imgEl) {
     }
     sCtx.drawImage(imgEl, 0, 0, w, h);
 
-    const { hands: detHands, devices } = await detectHandsAndDevices(srcCanvas);
-
-    // Double-gated verification through Stage-2 yoho_biomech.onnx
-    const verifiedHands = [];
-    for (const dh of detHands) {
-      const cand = await runBiomechCrop(srcCanvas, dh.bbox, dh.score);
-      if (cand.handPresence >= STAGE2_PRESENCE_THRESH && (dh.score * cand.handPresence) >= 0.20) {
-        verifiedHands.push(cand);
+    let res;
+    try {
+      res = await inferCanvasPipeline(srcCanvas, { allowPadRetry: true });
+    } catch (gpuErr) {
+      if (activeBackend === "webgpu") {
+        await fallbackToWasm(gpuErr);
+        res = await inferCanvasPipeline(srcCanvas, { allowPadRetry: true });
+      } else {
+        throw gpuErr;
       }
     }
-    if (verifiedHands.length === 2 && verifiedHands[0].anatomical_hand === verifiedHands[1].anatomical_hand) {
-      verifiedHands[0].anatomical_hand = "left";
-      verifiedHands[1].anatomical_hand = "right";
-    }
 
-    // Strictly require a verified Stage-1 + Stage-2 human hand (prevents false positives on standalone desk phones)
-    const occludedHand = null;
-
-    const elapsedMs = Math.round(performance.now() - t0);
-    cachedEvalState = { srcCanvas, rawHands: verifiedHands, devices, occludedHand, elapsedMs };
+    const instFps = 1000.0 / Math.max(res.elapsedMs, 1);
+    updateHud({ ms: res.elapsedMs, fps: instFps });
+    cachedEvalState = { srcCanvas, rawHands: res.rawHands, devices: res.devices, occludedHand: null, elapsedMs: res.elapsedMs };
     solveAndRenderFromState();
   } catch (err) {
     console.error("[YOHO] Inference error:", err);
@@ -1166,6 +1303,182 @@ async function runEvaluation(imgEl) {
     isEvaluating = false;
   }
 }
+
+function stopWebcam() {
+  isLiveWebcam = false;
+  if (liveRafId !== null) {
+    cancelAnimationFrame(liveRafId);
+    liveRafId = null;
+  }
+  if (webcamStream) {
+    webcamStream.getTracks().forEach((t) => t.stop());
+    webcamStream = null;
+  }
+  webcamVideo.srcObject = null;
+  liveCamBtn.classList.remove("live-active");
+  liveCamBtn.setAttribute("aria-pressed", "false");
+  liveCamBtnText.textContent = "Live webcam";
+  liveBadge.classList.add("hidden");
+  compareBtn.disabled = !(lastRawCanvas && cachedEvalState && cachedEvalState.rawHands && cachedEvalState.rawHands.length > 0);
+}
+
+async function startWebcam() {
+  if (!isReady) {
+    pendingLiveStart = true;
+    landingEvalCover.classList.remove("hidden");
+    return;
+  }
+  if (isLiveWebcam) {
+    stopWebcam();
+    return;
+  }
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    detectStrip.textContent = "Live webcam is not supported in this browser; please upload or take a photo.";
+    return;
+  }
+
+  try {
+    let stream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: "environment", width: { ideal: 960 }, height: { ideal: 720 } },
+        audio: false,
+      });
+    } catch {
+      stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+    }
+
+    webcamStream = stream;
+    webcamVideo.srcObject = stream;
+    await webcamVideo.play();
+
+    // Auto-mirror front-facing laptop/selfie webcams unless user explicitly toggled
+    const trackSettings = stream.getVideoTracks()[0]?.getSettings?.() || {};
+    if (trackSettings.facingMode === "user" || !trackSettings.facingMode) {
+      isMirrored = true;
+      mirrorBtn.setAttribute("aria-pressed", "true");
+    }
+
+    isLiveWebcam = true;
+    currentSourceImg = null;
+    activeExampleFile = null;
+    syncActiveExampleStyles();
+    emaFps = 0;
+    lastReportDomTs = 0;
+
+    landingView.classList.add("hidden");
+    workspaceView.classList.remove("hidden");
+    landingEvalCover.classList.add("hidden");
+    liveCamBtn.classList.add("live-active");
+    liveCamBtn.setAttribute("aria-pressed", "true");
+    liveCamBtnText.textContent = "Stop webcam";
+    liveBadge.classList.remove("hidden");
+    compareBtn.disabled = true;
+
+    const tick = async () => {
+      if (!isLiveWebcam) return;
+      if (!isEvaluating && webcamVideo.readyState >= 2 && webcamVideo.videoWidth > 0) {
+        isEvaluating = true;
+        try {
+          const vw = webcamVideo.videoWidth;
+          const vh = webcamVideo.videoHeight;
+          const scaleDown = Math.min(1.0, 768 / Math.max(vw, vh));
+          const cw = Math.max(1, Math.round(vw * scaleDown));
+          const ch = Math.max(1, Math.round(vh * scaleDown));
+
+          if (!liveFrameCanvas || liveFrameCanvas.width !== cw || liveFrameCanvas.height !== ch) {
+            liveFrameCanvas = document.createElement("canvas");
+            liveFrameCanvas.width = cw;
+            liveFrameCanvas.height = ch;
+          }
+          const fCtx = liveFrameCanvas.getContext("2d", { willReadFrequently: true });
+          fCtx.save();
+          if (isMirrored) {
+            fCtx.translate(cw, 0);
+            fCtx.scale(-1, 1);
+          }
+          fCtx.drawImage(webcamVideo, 0, 0, cw, ch);
+          fCtx.restore();
+
+          let res;
+          try {
+            res = await inferCanvasPipeline(liveFrameCanvas, { allowPadRetry: false });
+          } catch (gpuErr) {
+            if (activeBackend === "webgpu") {
+              await fallbackToWasm(gpuErr);
+              res = await inferCanvasPipeline(liveFrameCanvas, { allowPadRetry: false });
+            } else {
+              throw gpuErr;
+            }
+          }
+
+          if (!isLiveWebcam) return;
+          const instFps = 1000.0 / Math.max(res.elapsedMs, 1);
+          emaFps = emaFps === 0 ? instFps : (0.72 * emaFps + 0.28 * instFps);
+          updateHud({ ms: res.elapsedMs, fps: emaFps });
+
+          cachedEvalState = { srcCanvas: liveFrameCanvas, rawHands: res.rawHands, devices: res.devices, occludedHand: null, elapsedMs: res.elapsedMs };
+          const now = performance.now();
+          if (now - lastReportDomTs >= 140 || res.rawHands.length === 0) {
+            lastReportDomTs = now;
+            solveAndRenderFromState();
+          } else {
+            // Fast canvas-only skeleton refresh between throttled report table updates
+            const massG = Number(massSlider.value || DEFAULT_DEVICE_MASS_G);
+            const comShiftRatio = Number(comSlider.value || 0) / 100.0;
+            const cur = evaluateStateAtMass(liveFrameCanvas, res.rawHands, res.devices, massG, comShiftRatio);
+            drawOverlay(liveFrameCanvas, cur.solvedHands, cur.comOverlay, true);
+          }
+        } catch (err) {
+          console.error("[YOHO] Webcam inference error:", err);
+          detectStrip.textContent = `Webcam error: ${err.message || err}`;
+        } finally {
+          isEvaluating = false;
+        }
+      }
+      if (isLiveWebcam) {
+        liveRafId = requestAnimationFrame(tick);
+      }
+    };
+    liveRafId = requestAnimationFrame(tick);
+  } catch (err) {
+    console.warn("[YOHO] Webcam denied/unavailable:", err);
+    landingEvalCover.classList.add("hidden");
+    landingView.classList.add("hidden");
+    workspaceView.classList.remove("hidden");
+    renderReport({
+      valid: false,
+      statusText: `Camera access unavailable (${err.message || err}). Allow webcam permission or drop/select a photo instead.`,
+      elapsedMs: 0,
+    });
+  }
+}
+
+// Clickable HUD backend toggle (WebGPU <-> WASM live benchmark!)
+hudBackendBtn.addEventListener("click", async () => {
+  if (!isReady || !webgpuSupported || isSwitchingBackend || isEvaluating) return;
+  const nextEp = activeBackend === "webgpu" ? "wasm" : "webgpu";
+  isSwitchingBackend = true;
+  updateHud({ state: "loading" });
+  try {
+    const prevDet = detSession;
+    const prevBio = biomechSession;
+    const [sDet, sBio] = await createAndVerifySessions(nextEp);
+    detSession = sDet;
+    biomechSession = sBio;
+    activeBackend = nextEp;
+    await Promise.allSettled([prevDet?.release?.(), prevBio?.release?.()]);
+    updateHud({ backend: activeBackend });
+    if (currentSourceImg && !isLiveWebcam) {
+      await runEvaluation(currentSourceImg);
+    }
+  } catch (err) {
+    console.warn("[YOHO] Backend switch failed:", err);
+    updateHud({ backend: activeBackend });
+  } finally {
+    isSwitchingBackend = false;
+  }
+});
 
 // Live physical sliders & mass preset buttons -> 60 FPS instant MyoHand 39-muscle re-solve!
 massSlider.addEventListener("input", () => {
@@ -1247,11 +1560,13 @@ function wireDropTarget(el) {
 
 fileInput.addEventListener("change", (e) => { handleFile(e.target.files[0]); fileInput.value = ""; });
 cameraInput.addEventListener("change", (e) => { handleFile(e.target.files[0]); cameraInput.value = ""; });
-dropZone.addEventListener("click", (e) => { if (!e.target.closest("#landingCameraBtn")) fileInput.click(); });
+dropZone.addEventListener("click", (e) => { if (!e.target.closest("#landingCameraBtn") && !e.target.closest("#landingLiveCamBtn")) fileInput.click(); });
 dropZone.addEventListener("keydown", (e) => {
   if (e.key === "Enter" || e.key === " ") { e.preventDefault(); fileInput.click(); }
 });
 landingCameraBtn.addEventListener("click", (e) => { e.stopPropagation(); cameraInput.click(); });
+landingLiveCamBtn.addEventListener("click", (e) => { e.stopPropagation(); startWebcam(); });
+liveCamBtn.addEventListener("click", () => { startWebcam(); });
 wireDropTarget(dropZone);
 wireDropTarget(wsDropZone);
 
@@ -1264,6 +1579,7 @@ window.addEventListener("paste", (e) => {
 });
 
 backBtn.addEventListener("click", () => {
+  stopWebcam();
   workspaceView.classList.add("hidden");
   landingView.classList.remove("hidden");
   activeExampleFile = null;
@@ -1273,7 +1589,7 @@ backBtn.addEventListener("click", () => {
 mirrorBtn.addEventListener("click", () => {
   isMirrored = !isMirrored;
   mirrorBtn.setAttribute("aria-pressed", String(isMirrored));
-  if (currentSourceImg && isReady) runEvaluation(currentSourceImg);
+  if (currentSourceImg && isReady && !isLiveWebcam) runEvaluation(currentSourceImg);
 });
 
 function showOriginal(on) {
@@ -1297,5 +1613,6 @@ saveBtn.addEventListener("click", () => {
 populateExamples();
 initAllModels().catch((err) => {
   console.error("[YOHO] Boot error:", err);
+  updateHud({ state: "error" });
   setStatus("error", `Failed to load YOHO Pure-ONNX bundle: ${err.message || err}`);
 });

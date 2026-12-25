@@ -50,7 +50,118 @@ html, body {
   min-height: 100vh;
   display: flex;
   flex-direction: column;
-  padding: 28px 20px 22px;
+  padding: 58px 20px 22px;
+}
+
+/* ================= RUNTIME TELEMETRY HUD ================= */
+.runtime-hud {
+  position: fixed;
+  top: 12px;
+  right: 16px;
+  z-index: 40;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 10px 4px 5px;
+  background: rgba(255, 255, 255, 0.92);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  box-shadow: 0 2px 10px rgba(20, 20, 19, 0.06);
+  font-family: var(--mono);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-2);
+  user-select: none;
+}
+
+.hud-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--ink);
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.25;
+  cursor: default;
+  transition: background-color 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
+}
+
+.hud-chip.toggleable {
+  cursor: pointer;
+}
+
+.hud-chip.toggleable:hover {
+  box-shadow: 0 0 0 2px rgba(20, 20, 19, 0.08);
+}
+
+.hud-chip.webgpu {
+  color: var(--good);
+  background: var(--good-bg);
+  border-color: var(--good-bd);
+}
+
+.hud-chip.wasm {
+  color: #0369a1;
+  background: #f0f9ff;
+  border-color: #bae6fd;
+}
+
+.hud-chip.loading {
+  color: var(--warn);
+  background: var(--warn-bg);
+  border-color: var(--warn-bd);
+}
+
+.hud-chip.error {
+  color: var(--bad);
+  background: var(--bad-bg);
+  border-color: var(--bad-bd);
+}
+
+.hud-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: currentColor;
+  flex-shrink: 0;
+}
+
+.hud-chip.webgpu .hud-dot {
+  box-shadow: 0 0 0 2px rgba(21, 128, 61, 0.22);
+}
+
+.hud-chip.loading .hud-dot {
+  animation: hud-pulse 1.1s ease-in-out infinite;
+}
+
+.hud-sep {
+  width: 1px;
+  height: 12px;
+  background: var(--line);
+  flex-shrink: 0;
+}
+
+.hud-metric {
+  color: var(--ink);
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.hud-size {
+  color: var(--muted);
+  font-weight: 400;
+}
+
+@keyframes hud-pulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.4; transform: scale(0.82); }
 }
 
 /* ================= LANDING STATE ================= */
@@ -430,6 +541,58 @@ kbd {
 .tool-btn:disabled {
   opacity: 0.45;
   cursor: not-allowed;
+}
+
+.live-btn-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--muted);
+  flex-shrink: 0;
+  transition: background-color 0.14s ease, box-shadow 0.14s ease;
+}
+
+.tool-btn:hover .live-btn-dot {
+  background: #dc2626;
+}
+
+.tool-btn.live-active {
+  background: var(--bad-bg);
+  border-color: var(--bad-bd);
+  color: var(--bad);
+}
+
+.tool-btn.live-active .live-btn-dot {
+  background: #dc2626;
+  box-shadow: 0 0 0 3px rgba(220, 38, 38, 0.22);
+  animation: hud-pulse 1.2s ease-in-out infinite;
+}
+
+.live-badge {
+  position: absolute;
+  top: 16px;
+  right: 16px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  color: #ffffff;
+  background: rgba(185, 28, 28, 0.9);
+  padding: 4px 9px;
+  border-radius: 999px;
+  pointer-events: none;
+}
+
+.live-pulse {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #ffffff;
+  display: inline-block;
+  animation: hud-pulse 1.1s ease-in-out infinite;
 }
 
 .ws-grid {
@@ -1161,6 +1324,20 @@ kbd {
 }
 
 @media (max-width: 560px) {
+  .page {
+    padding: 54px 14px 20px;
+  }
+  .runtime-hud {
+    top: 8px;
+    right: 10px;
+    gap: 6px;
+    padding: 3px 8px 3px 4px;
+    font-size: 10.5px;
+  }
+  .hud-chip {
+    padding: 2px 7px;
+    font-size: 10.5px;
+  }
   .examples-row {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
@@ -1168,5 +1345,12 @@ kbd {
     display: block;
     margin-left: 0;
     margin-top: 2px;
+  }
+}
+
+@media (max-width: 440px) {
+  .hud-size,
+  .runtime-hud .hud-sep:last-of-type {
+    display: none;
   }
 }

@@ -4,7 +4,7 @@
 
 [![License: MIT Code](https://img.shields.io/badge/Code%20License-MIT-blue.svg)](LICENSE)
 [![Weights: Research Only](https://img.shields.io/badge/Weights-Research%20%2F%20Non--Commercial-orange.svg)](LICENSE)
-[![Live Browser Demo](https://img.shields.io/badge/%F0%9F%A4%97%20Live%20Demo-Pure--ONNX%20WASM-blue.svg)](https://huggingface.co/spaces/feedseawave/YOHO)
+[![Live Browser Demo](https://img.shields.io/badge/%F0%9F%A4%97%20Live%20Demo-Pure--ONNX%20WebGPU%20%2F%20WASM-blue.svg)](https://huggingface.co/spaces/feedseawave/YOHO)
 [![Hugging Face Model](https://img.shields.io/badge/%F0%9F%A4%97%20Model-feedseawave%2FYOHO-yellow.svg)](https://huggingface.co/feedseawave/YOHO)
 [![Zero MediaPipe](https://img.shields.io/badge/Runtime-100%25%20Pure%20ONNX%20(Zero%20MediaPipe)-brightgreen.svg)](#architecture-100-pure-onnx--zero-mediapipe)
 [![CPU Latency](https://img.shields.io/badge/Desktop%20CPU-~90--125%20ms%20End--to--End-success.svg)](#quick-start-pure-cpu--zero-pytorch--zero-mediapipe)
@@ -20,7 +20,7 @@
 
 **YOHO (You Only Hold Once) v1.0** is a pure-vision (non-LLM), CPU- and browser-native musculoskeletal ergonomics engine designed for **Human Factors, UX Research, and Industrial Design** teams to evaluate handheld device grip comfort (smartphones, gamepads, mice, handheld tools) from a **single RGB photo** — supporting **single-hand (21 joints)** and **dual-hand (42 joints)** grasps with **100% self-trained ONNX models** and **zero MediaPipe / TFLite / PyTorch runtime dependencies**.
 
-> **Try it instantly with zero installation:** Open the [YOHO v1.0 Live Browser Demo](https://huggingface.co/spaces/feedseawave/YOHO) — powered exclusively by `onnxruntime-web` (WebAssembly) and our browser-native MyoHand 39-muscle QP solver. Every photo stays **100% locally in your browser** (zero server uploads).
+> **Try it instantly with zero installation:** Open the [YOHO v1.0 Live Browser Demo](https://huggingface.co/spaces/feedseawave/YOHO) — powered exclusively by `onnxruntime-web` (**WebGPU** with automatic **WASM SIMD** fallback), **real-time Live Webcam tracking**, a persistent top-right **Runtime Telemetry HUD** (`WebGPU/WASM · FPS · ms · 58.7 MB`), and our browser-native MyoHand 39-muscle QP solver. Every photo and camera frame stays **100% locally in your browser** (zero server uploads).
 
 ### What's New in YOHO v1.0?
 

@@ -71,8 +71,6 @@ DEFAULT_DET_ONNX_REL = Path("models/yoho_det.onnx")
 BIOMECH_RELEASE_URLS = (
     "https://huggingface.co/feedseawave/YOHO/resolve/main/yoho_biomech.onnx",
     "https://github.com/feedseawave/YOHO/releases/download/v1.0.0/yoho_biomech.onnx",
-    "https://huggingface.co/feedseawave/YOHO/resolve/main/yoho_v0_4.onnx",
-    "https://github.com/feedseawave/YOHO/releases/download/v0.4.0/yoho_v0_4.onnx",
 )
 DET_RELEASE_URLS = (
     "https://huggingface.co/feedseawave/YOHO/resolve/main/yoho_det.onnx",
@@ -113,7 +111,7 @@ def ensure_checkpoint(
     path = Path(checkpoint_path)
     if path.exists():
         return path
-    if path.suffix.lower() == ".onnx" and path.name in ("yoho_biomech.onnx", "yoho_v0_4.onnx", "yoho_v0_3.onnx"):
+    if path.suffix.lower() == ".onnx" and path.name in ("yoho_biomech.onnx", "yoho_v0_3.onnx"):
         return _download_first_available(path, download_urls)
     raise FileNotFoundError(f"Checkpoint not found: {path}")
 

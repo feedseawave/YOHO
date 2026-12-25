@@ -35,7 +35,7 @@ datasets:
 - **Multi-Factor Discomfort Warning & Live Mass Tolerance Bar (`60–650 g`)**: replaces arbitrary subjective comfort ratings with an objective multi-threshold discomfort indicator (`>15% MVC` Rohmert sustained limit, `>0.045 N·m` torque, `>5.0 N` clamp, or extreme joint ROM load) and sweeps `60–650 g` in real time to reveal the exact gram threshold where a grasp crosses from sustained-safe into fatigue & discomfort;
 - **Strict Two-Stage Open-World Non-Hand & Standalone-Device Refusal** (`100%` refusal on croissants, cups, laptops, books, and standalone desk phones).
 
-- **Try Live in Browser (100% Local Pure-ONNX WASM, Zero MediaPipe, Zero Upload):** [Hugging Face Space (`feedseawave/YOHO`)](https://huggingface.co/spaces/feedseawave/YOHO)
+- **Try Live in Browser (100% Local Pure-ONNX WebGPU / WASM + Live Webcam, Zero Upload):** [Hugging Face Space (`feedseawave/YOHO`)](https://huggingface.co/spaces/feedseawave/YOHO)
 - **Source Code, Training Scripts, Colab Notebook & Gradio App:** [GitHub (`feedseawave/YOHO`)](https://github.com/feedseawave/YOHO)
 
 ## Hosted Pure-ONNX Models (Zero Third-Party Runtime Binaries)
@@ -44,10 +44,9 @@ datasets:
 | :--- | :---: | :---: | :--- |
 | `yoho_det.onnx` | **17.50 MB** | **4.58M** | **Stage-1 Open-World Detector** (`MobileNetV3-Large + BiFPN/PANet`, `384×384`, QFL+GIoU): detects `hand` & `device` boxes (`~10 ms` desktop CPU) with `98.5%` open-world negative refusal |
 | `yoho_biomech.onnx` | **41.17 MB** | **10.76M** | **Stage-2 SimCC + Biomechanics Net** (`ConvNeXt-Pico + 64×64 FPN + 512-bin SimCC`, `256×256`): predicts 2D/3D hand joints, 6-group MyoHand `%MVC`, 21-joint strain, 0–10 comfort scores, `hand_presence`, and handedness |
-| `yoho_v0_4.onnx` | 35.37 MB | 9.12M | Archived v0.4 checkpoint (legacy 3-stage hybrid) |
 | `yoho_v0_3.onnx` | 33.77 MB | 8.71M | Archived v0.3 checkpoint |
 
-*(MediaPipe `hand_landmarker.task` and `efficientdet_lite0.tflite` are completely removed from the v1.0 runtime.)*
+*(Legacy v0.4.0 `yoho_v0_4.onnx` has been retired and superseded by v1.0.0; MediaPipe `hand_landmarker.task` and `efficientdet_lite0.tflite` are completely removed from the v1.0 runtime.)*
 
 ## Benchmarks (YOHO v1.0)
 

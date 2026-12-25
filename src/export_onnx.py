@@ -18,48 +18,166 @@ Exports:
 from __future__ import annotations
 
 import argparse
+import re
 import time
 from pathlib import Path
-from typing import Tuple
+from typing import List, Tuple
 
 import numpy as np
-import torch
-import torch.nn as nn
 
-from .detector import DET_BACKBONE, DET_IMG_SIZE, YOHODetectorNet
-from .model import DEFAULT_BACKBONE, POSE_IMG_SIZE, GraspErgonomicsNet
+# Printable ASCII byte-stream privacy patterns checked on every exported ONNX file.
+# Applied to contiguous printable ASCII runs (>= 6 chars) so random float32 tensor bytes
+# cannot trigger false positives while any real filesystem path or stack trace is caught.
+_PRINTABLE_ASCII_RUN = re.compile(rb"[\x20-\x7e]{6,}")
+
+LOCAL_PATH_PATTERNS: Tuple[Tuple[str, re.Pattern[bytes]], ...] = (
+    ("linux_home", re.compile(rb"/home/[A-Za-z0-9._-]{2,}(?:/[A-Za-z0-9._/@~+-]+)*")),
+    ("macos_users", re.compile(rb"/Users/[A-Za-z0-9._-]{2,}(?:/[A-Za-z0-9._/@~+-]+)*")),
+    ("linux_root", re.compile(rb"/root/[A-Za-z0-9._/@~+-]{2,}")),
+    ("wsl_mnt", re.compile(rb"/mnt/[a-zA-Z]/[A-Za-z0-9._/@~+-]{2,}")),
+    (
+        "win_drive",
+        re.compile(
+            rb"(?<![A-Za-z0-9_])[A-Za-z]:\\(?:Users|Windows|Program Files|projects|work|Temp|AppData|[A-Za-z0-9._-]{2,}\\)[A-Za-z0-9._ \\/-]*"
+        ),
+    ),
+    ("unc_path", re.compile(rb"\\\\[A-Za-z0-9._$-]{2,}\\[A-Za-z0-9._ -]{2,}")),
+    ("venv_dir", re.compile(rb"\.venvs?[/\\][A-Za-z0-9._-]{2,}")),
+    ("torch_stack_trace", re.compile(rb"pkg\.torch\.onnx\.stack_trace")),
+)
 
 
-def _repack_single_file_onnx(output_path: Path) -> None:
-    try:
-        import onnx  # type: ignore
-
-        data_file = output_path.with_name(output_path.name + ".data")
-        if data_file.exists():
-            onnx_model = onnx.load(str(output_path), load_external_data=True)
-            onnx.save_model(onnx_model, str(output_path), save_as_external_data=False)
-            data_file.unlink(missing_ok=True)
-    except Exception as exc:
-        print(f"[ONNX] Note: external data check ({exc})")
+def _mask_sensitive_snippet(raw: bytes) -> str:
+    text = raw.decode("utf-8", errors="replace")
+    text = re.sub(r"/home/[^/\s\"']+", "/home/<REDACTED>", text)
+    text = re.sub(r"/Users/[^/\s\"']+", "/Users/<REDACTED>", text)
+    text = re.sub(r"(?i)([A-Za-z]:\\Users\\)[^\\\s\"']+", r"\1<REDACTED>", text)
+    if len(text) > 80:
+        text = text[:36] + "..." + text[-28:]
+    return text
 
 
-class _BiomechOnnxWrapper(nn.Module):
-    def __init__(self, model: GraspErgonomicsNet) -> None:
-        super().__init__()
-        self.model = model
+def _contains_local_path(text: str) -> bool:
+    if not text:
+        return False
+    raw = text.encode("utf-8", errors="ignore")
+    return any(pat.search(raw) for _, pat in LOCAL_PATH_PATTERNS)
 
-    def forward(
-        self, image: torch.Tensor
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        out = self.model(image)
-        return (
-            out["scores"],
-            out["muscle_mvc"],
-            out["joint_strain"],
-            out["joints_2d"],
-            out["joints_3d"],
-            out["hand_meta"],
+
+def strip_onnx_metadata(onnx_model) -> int:
+    """Strip PyTorch ONNX debug/stack-trace metadata and local-path strings recursively."""
+    import onnx  # type: ignore
+
+    removed = 0
+
+    def _clean_props(props) -> int:
+        n = 0
+        kept: List[Tuple[str, str]] = []
+        for prop in props:
+            if (
+                prop.key == "pkg.torch.onnx.stack_trace"
+                or prop.key.startswith("pkg.torch.onnx.")
+                or _contains_local_path(prop.key)
+                or _contains_local_path(prop.value)
+            ):
+                n += 1
+            else:
+                kept.append((prop.key, prop.value))
+        if n > 0:
+            del props[:]
+            for k, v in kept:
+                entry = props.add()
+                entry.key = k
+                entry.value = v
+        return n
+
+    def _clean_graph(graph) -> int:
+        n = _clean_props(graph.metadata_props)
+        if graph.doc_string and _contains_local_path(graph.doc_string):
+            graph.doc_string = ""
+            n += 1
+        for node in graph.node:
+            n += _clean_props(node.metadata_props)
+            if node.doc_string and _contains_local_path(node.doc_string):
+                node.doc_string = ""
+                n += 1
+            for attr in node.attribute:
+                if attr.type == onnx.AttributeProto.GRAPH and attr.HasField("g"):
+                    n += _clean_graph(attr.g)
+                elif attr.type == onnx.AttributeProto.GRAPHS:
+                    for subgraph in attr.graphs:
+                        n += _clean_graph(subgraph)
+        return n
+
+    removed += _clean_props(onnx_model.metadata_props)
+    if onnx_model.doc_string and _contains_local_path(onnx_model.doc_string):
+        onnx_model.doc_string = ""
+        removed += 1
+    removed += _clean_graph(onnx_model.graph)
+    return removed
+
+
+def scan_onnx_local_paths(onnx_path: Path) -> List[Tuple[str, str]]:
+    """Scan raw ONNX byte stream for local filesystem paths or PyTorch stack traces (returns masked hits)."""
+    raw = onnx_path.read_bytes()
+    ascii_blob = b"\n".join(_PRINTABLE_ASCII_RUN.findall(raw))
+    findings: List[Tuple[str, str]] = []
+    for label, pattern in LOCAL_PATH_PATTERNS:
+        hits = pattern.findall(ascii_blob)
+        if hits:
+            for masked in sorted({_mask_sensitive_snippet(h) for h in hits})[:5]:
+                findings.append((label, masked))
+    return findings
+
+
+def assert_no_local_paths_in_onnx(onnx_path: Path) -> None:
+    """Fail immediately if the serialized ONNX byte stream contains local paths or stack traces."""
+    findings = scan_onnx_local_paths(onnx_path)
+    if findings:
+        summary = "; ".join(f"{label}={snippet}" for label, snippet in findings)
+        raise RuntimeError(
+            f"[ONNX-Privacy] Aborting export: detected local path or debug trace metadata in {onnx_path.name}: {summary}"
         )
+
+
+def sanitize_and_verify_onnx(output_path: Path) -> int:
+    """Repack into a single-file ONNX, strip debug/path metadata, and assert zero path leaks."""
+    import onnx  # type: ignore
+
+    data_file = output_path.with_name(output_path.name + ".data")
+    onnx_model = onnx.load(str(output_path), load_external_data=True)
+    removed = strip_onnx_metadata(onnx_model)
+    onnx.save_model(onnx_model, str(output_path), save_as_external_data=False)
+    if data_file.exists():
+        data_file.unlink(missing_ok=True)
+    assert_no_local_paths_in_onnx(output_path)
+    print(f"[ONNX-Privacy] Stripped {removed} metadata entries & verified 0 local-path leaks in {output_path.name}")
+    return removed
+
+
+def _build_biomech_wrapper(model):
+    import torch
+    import torch.nn as nn
+
+    class _BiomechOnnxWrapper(nn.Module):
+        def __init__(self, inner) -> None:
+            super().__init__()
+            self.model = inner
+
+        def forward(
+            self, image: torch.Tensor
+        ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+            out = self.model(image)
+            return (
+                out["scores"],
+                out["muscle_mvc"],
+                out["joint_strain"],
+                out["joints_2d"],
+                out["joints_3d"],
+                out["hand_meta"],
+            )
+
+    return _BiomechOnnxWrapper(model)
 
 
 def export_detector_to_onnx(
@@ -67,6 +185,11 @@ def export_detector_to_onnx(
     output_path: str | Path,
     opset: int = 18,
 ) -> Path:
+    import inspect
+    import torch
+
+    from .detector import DET_BACKBONE, DET_IMG_SIZE, YOHODetectorNet
+
     checkpoint_path = Path(checkpoint_path)
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -85,8 +208,6 @@ def export_detector_to_onnx(
     with torch.no_grad():
         pt_dets = model(dummy)
 
-    import inspect
-
     export_kwargs = dict(
         input_names=["image"],
         output_names=["detections"],
@@ -98,7 +219,7 @@ def export_detector_to_onnx(
         export_kwargs["dynamo"] = False
 
     torch.onnx.export(model, dummy, str(output_path), **export_kwargs)
-    _repack_single_file_onnx(output_path)
+    sanitize_and_verify_onnx(output_path)
     mb = output_path.stat().st_size / (1024 * 1024)
     print(f"[ONNX-Det] Exported {output_path} ({mb:.2f} MB | {total_params / 1e6:.2f}M params)")
 
@@ -123,6 +244,11 @@ def export_to_onnx(
     quantize_int8: bool = False,
     opset: int = 18,
 ) -> Path:
+    import inspect
+    import torch
+
+    from .model import DEFAULT_BACKBONE, POSE_IMG_SIZE, GraspErgonomicsNet
+
     checkpoint_path = Path(checkpoint_path)
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -147,13 +273,11 @@ def export_to_onnx(
     model.eval()
     total_params, _ = model.count_parameters()
 
-    wrapper = _BiomechOnnxWrapper(model).eval()
+    wrapper = _build_biomech_wrapper(model).eval()
     dummy = torch.randn(1, 3, img_size, img_size, dtype=torch.float32)
 
     with torch.no_grad():
         pt_outs = wrapper(dummy)
-
-    import inspect
 
     output_names = ["scores", "muscle_mvc", "joint_strain", "joints_2d", "joints_3d", "hand_meta"]
     export_kwargs = dict(
@@ -167,7 +291,7 @@ def export_to_onnx(
         export_kwargs["dynamo"] = False
 
     torch.onnx.export(wrapper, dummy, str(output_path), **export_kwargs)
-    _repack_single_file_onnx(output_path)
+    sanitize_and_verify_onnx(output_path)
     fp32_mb = output_path.stat().st_size / (1024 * 1024)
     print(f"[ONNX-Biomech] Exported {output_path} ({fp32_mb:.2f} MB | {total_params / 1e6:.2f}M params)")
 
@@ -191,26 +315,33 @@ def export_to_onnx(
 
         int8_path = output_path.with_name(output_path.stem + "_int8.onnx")
         quantize_dynamic(model_input=str(output_path), model_output=str(int8_path), weight_type=QuantType.QUInt8)
+        sanitize_and_verify_onnx(int8_path)
         print(f"[ONNX-INT8] Saved {int8_path} ({int8_path.stat().st_size / (1024 * 1024):.2f} MB)")
 
     return output_path
 
 
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Export YOHO v1.0 checkpoints to ONNX")
+    p = argparse.ArgumentParser(description="Export YOHO v1.0 checkpoints to ONNX (with automatic privacy metadata stripping)")
     p.add_argument("--kind", choices=["biomech", "det"], default="biomech")
-    p.add_argument("--checkpoint", type=str, required=True)
+    p.add_argument("--checkpoint", type=str, default=None)
     p.add_argument("--output", type=str, default=None)
     p.add_argument("--quantize-int8", action="store_true")
     p.add_argument("--opset", type=int, default=18)
+    p.add_argument("--sanitize-only", type=str, default=None, help="Strip debug/path metadata and verify an existing .onnx file in place")
     return p.parse_args()
 
 
 if __name__ == "__main__":
     args = parse_args()
-    default_name = "yoho_det.onnx" if args.kind == "det" else "yoho_biomech.onnx"
-    out = args.output or str(Path(args.checkpoint).with_name(default_name))
-    if args.kind == "det":
-        export_detector_to_onnx(args.checkpoint, out, opset=args.opset)
+    if args.sanitize_only:
+        sanitize_and_verify_onnx(Path(args.sanitize_only))
     else:
-        export_to_onnx(args.checkpoint, out, quantize_int8=args.quantize_int8, opset=args.opset)
+        if not args.checkpoint:
+            raise SystemExit("--checkpoint is required unless --sanitize-only is specified.")
+        default_name = "yoho_det.onnx" if args.kind == "det" else "yoho_biomech.onnx"
+        out = args.output or str(Path(args.checkpoint).with_name(default_name))
+        if args.kind == "det":
+            export_detector_to_onnx(args.checkpoint, out, opset=args.opset)
+        else:
+            export_to_onnx(args.checkpoint, out, quantize_int8=args.quantize_int8, opset=args.opset)
