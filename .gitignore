@@ -9,6 +9,7 @@ __pycache__/
 # Large model weights & datasets (host ONNX/PT on Hugging Face Hub or GitHub Releases)
 models/*.onnx
 models/*.onnx.data
+models/*.safetensors
 models/*.pt
 models/*.task
 models/*.tflite

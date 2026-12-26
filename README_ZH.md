@@ -86,7 +86,7 @@ pip install -r requirements-cpu.txt
 python -m src.app
 ```
 
-首次运行将自动从 [GitHub Releases (`v1.0.0`)](https://github.com/feedseawave/YOHO/releases/tag/v1.0.0)（或自动回退至 [Hugging Face Hub](https://huggingface.co/feedseawave/YOHO)）下载 `models/yoho_det.onnx`（17.5 MB）与 `models/yoho_biomech.onnx`（41.2 MB），并在浏览器打开 `http://127.0.0.1:7860`。
+首次运行将自动从 [GitHub Releases (`v1.0.0`)](https://github.com/feedseawave/YOHO/releases/tag/v1.0.0)（或自动回退至 [Hugging Face Hub](https://huggingface.co/feedseawave/YOHO)，HF 同时托管原生 PyTorch `yoho_det.safetensors` 与 `yoho_biomech.safetensors` 便于科研直接加载与微调）下载 `models/yoho_det.onnx`（17.5 MB）与 `models/yoho_biomech.onnx`（41.2 MB），并在浏览器打开 `http://127.0.0.1:7860`。
 
 ### 本地运行纯浏览器 WebGPU / WASM 演示
 

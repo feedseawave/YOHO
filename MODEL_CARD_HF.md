@@ -16,8 +16,10 @@ tags:
   - dual-hand
   - simcc
   - onnx
+  - safetensors
   - cpu-inference
   - onnxruntime-web
+  - webgpu
 datasets:
   - FreiHAND
   - COCO-WholeBody
@@ -38,15 +40,34 @@ datasets:
 - **Try Live in Browser (100% Local Pure-ONNX WebGPU / WASM + Live Webcam, Zero Upload):** [Hugging Face Space (`feedseawave/YOHO`)](https://huggingface.co/spaces/feedseawave/YOHO)
 - **Source Code, Training Scripts, Colab Notebook & Gradio App:** [GitHub (`feedseawave/YOHO`)](https://github.com/feedseawave/YOHO)
 
-## Hosted Pure-ONNX Models (Zero Third-Party Runtime Binaries)
+## Hosted v1.0.0 Weights (Pure ONNX + PyTorch Safetensors)
 
-| File | Size | Params | Role in YOHO v1.0 Pipeline |
-| :--- | :---: | :---: | :--- |
-| `yoho_det.onnx` | **17.50 MB** | **4.58M** | **Stage-1 Open-World Detector** (`MobileNetV3-Large + BiFPN/PANet`, `384×384`, QFL+GIoU): detects `hand` & `device` boxes (`~10 ms` desktop CPU) with `98.5%` open-world negative refusal |
-| `yoho_biomech.onnx` | **41.17 MB** | **10.76M** | **Stage-2 SimCC + Biomechanics Net** (`ConvNeXt-Pico + 64×64 FPN + 512-bin SimCC`, `256×256`): predicts 2D/3D hand joints, 6-group MyoHand `%MVC`, 21-joint strain, 0–10 comfort scores, `hand_presence`, and handedness |
-| `yoho_v0_3.onnx` | 33.77 MB | 8.71M | Archived v0.3 checkpoint |
+| File | Format | Size | Params | Role in YOHO v1.0 Pipeline |
+| :--- | :---: | :---: | :---: | :--- |
+| `yoho_det.onnx` | ONNX (opset 18) | **17.50 MB** | **4.58M** | **Stage-1 Open-World Detector** (`MobileNetV3-Large + BiFPN/PANet`, `384×384`, QFL+GIoU): detects `hand` & `device` boxes (`~10 ms` desktop CPU) with `98.5%` open-world negative refusal |
+| `yoho_biomech.onnx` | ONNX (opset 18) | **41.17 MB** | **10.76M** | **Stage-2 SimCC + Biomechanics Net** (`ConvNeXt-Pico + 64×64 FPN + 512-bin SimCC`, `256×256`): predicts 2D/3D hand joints, 6-group MyoHand `%MVC`, 21-joint strain, 0–10 comfort scores, `hand_presence`, and handedness |
+| `yoho_det.safetensors` | Safetensors (`pt`) | **17.65 MB** | **4.58M** | PyTorch `state_dict` for `YOHODetectorNet` (`strict=True`, max diff vs ONNX `2.38e-7`; inference-folded BN absorbed into `conv.weight` + `bn.bias` — keep BN frozen in `eval()` if fine-tuning) |
+| `yoho_biomech.safetensors` | Safetensors (`pt`) | **41.07 MB** | **10.76M** | Lossless, unfused PyTorch `state_dict` for `GraspErgonomicsNet` (`strict=True`, zero BatchNorm layers, max diff vs ONNX `4.0e-5`, ready for direct PyTorch inference or fine-tuning) |
 
-*(Legacy v0.4.0 `yoho_v0_4.onnx` has been retired and superseded by v1.0.0; MediaPipe `hand_landmarker.task` and `efficientdet_lite0.tflite` are completely removed from the v1.0 runtime.)*
+*(Legacy v0.3/v0.4 checkpoints and all MediaPipe `.task` / `.tflite` binaries have been retired from this repository; v1.0.0 is 100% pure self-trained weights.)*
+
+### Quick Load in PyTorch (`safetensors`)
+
+```python
+from huggingface_hub import hf_hub_download
+from safetensors.torch import load_file
+from src.detector import YOHODetectorNet
+from src.model import GraspErgonomicsNet
+
+det_path = hf_hub_download("feedseawave/YOHO", "yoho_det.safetensors")
+bio_path = hf_hub_download("feedseawave/YOHO", "yoho_biomech.safetensors")
+
+detector = YOHODetectorNet(pretrained=False).eval()
+detector.load_state_dict(load_file(det_path), strict=True)
+
+biomech = GraspErgonomicsNet(pretrained=False).eval()
+biomech.load_state_dict(load_file(bio_path), strict=True)
+```
 
 ## Benchmarks (YOHO v1.0)
 

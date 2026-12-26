@@ -180,6 +180,29 @@ def _build_biomech_wrapper(model):
     return _BiomechOnnxWrapper(model)
 
 
+def save_clean_safetensors(model, output_path: Path, metadata: dict) -> Path | None:
+    """Save PyTorch state_dict as zero-pickle .safetensors with clean, path-free metadata."""
+    try:
+        from safetensors.torch import save_file  # type: ignore
+    except ImportError:
+        print("[Safetensors] Skipping .safetensors export (package `safetensors` not installed).")
+        return None
+
+    clean_meta = {"format": "pt"}
+    for k, v in metadata.items():
+        ks, vs = str(k), str(v)
+        if _contains_local_path(ks) or _contains_local_path(vs):
+            raise RuntimeError(f"[Safetensors-Privacy] Aborting: local path detected in metadata key={ks!r}")
+        clean_meta[ks] = vs
+
+    st_path = output_path.with_suffix(".safetensors")
+    sd = {k: v.detach().cpu().contiguous() for k, v in model.state_dict().items()}
+    save_file(sd, str(st_path), metadata=clean_meta)
+    mb = st_path.stat().st_size / (1024 * 1024)
+    print(f"[Safetensors] Saved clean {st_path.name} ({mb:.2f} MB | {len(sd)} tensors)")
+    return st_path
+
+
 def export_detector_to_onnx(
     checkpoint_path: str | Path,
     output_path: str | Path,
@@ -220,6 +243,19 @@ def export_detector_to_onnx(
 
     torch.onnx.export(model, dummy, str(output_path), **export_kwargs)
     sanitize_and_verify_onnx(output_path)
+    save_clean_safetensors(
+        model,
+        output_path,
+        metadata={
+            "model_name": "YOHO-Detector",
+            "version": "1.0.0",
+            "architecture": f"YOHODetectorNet ({backbone} + BiFPN/PANet)",
+            "img_size": str(img_size),
+            "fpn_dim": str(fpn_dim),
+            "bn_folded": "false",
+            "license": "research-non-commercial (COCO-WholeBody + FreiHAND)",
+        },
+    )
     mb = output_path.stat().st_size / (1024 * 1024)
     print(f"[ONNX-Det] Exported {output_path} ({mb:.2f} MB | {total_params / 1e6:.2f}M params)")
 
@@ -292,6 +328,20 @@ def export_to_onnx(
 
     torch.onnx.export(wrapper, dummy, str(output_path), **export_kwargs)
     sanitize_and_verify_onnx(output_path)
+    save_clean_safetensors(
+        model,
+        output_path,
+        metadata={
+            "model_name": "YOHO-Biomech",
+            "version": "1.0.0",
+            "architecture": f"GraspErgonomicsNet ({backbone} + {spatial_size}x{spatial_size} FPN + {simcc_bins}-bin SimCC)",
+            "img_size": str(img_size),
+            "spatial_size": str(spatial_size),
+            "simcc_bins": str(simcc_bins),
+            "bn_folded": "false",
+            "license": "research-non-commercial (FreiHAND + COCO-WholeBody)",
+        },
+    )
     fp32_mb = output_path.stat().st_size / (1024 * 1024)
     print(f"[ONNX-Biomech] Exported {output_path} ({fp32_mb:.2f} MB | {total_params / 1e6:.2f}M params)")
 

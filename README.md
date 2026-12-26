@@ -109,7 +109,7 @@ pip install -r requirements-cpu.txt
 python -m src.app
 ```
 
-On first launch, `python -m src.app` automatically downloads `models/yoho_det.onnx` (`17.5 MB`) and `models/yoho_biomech.onnx` (`41.2 MB`) from [GitHub Releases (`v1.0.0`)](https://github.com/feedseawave/YOHO/releases/tag/v1.0.0) (with automatic fallback to [Hugging Face Hub](https://huggingface.co/feedseawave/YOHO)) and opens `http://127.0.0.1:7860`, where you can:
+On first launch, `python -m src.app` automatically downloads `models/yoho_det.onnx` (`17.5 MB`) and `models/yoho_biomech.onnx` (`41.2 MB`) from [GitHub Releases (`v1.0.0`)](https://github.com/feedseawave/YOHO/releases/tag/v1.0.0) (with automatic fallback to [Hugging Face Hub](https://huggingface.co/feedseawave/YOHO), which also hosts PyTorch `.safetensors` weights `yoho_det.safetensors` & `yoho_biomech.safetensors` for direct PyTorch inference and fine-tuning) and opens `http://127.0.0.1:7860`, where you can:
 1. Evaluate single-hand or dual-hand photos with live **Device Mass (`60–650 g`)** and **Hardware CoM Shift** sliders, 21/42-joint SimCC strain X-rays, Newtonian mechanics, and 6-group `%MVC` load bars;
 2. Batch-evaluate folders of device prototypes/participants and export an Excel/SPSS/R-ready CSV including `tipping_torque_nm`, `lever_arm_mm`, `required_grip_force_n`, `peak_mvc_pct`, and all 6 muscle-group `%MVC` columns.
 

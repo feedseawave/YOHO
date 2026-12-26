@@ -111,7 +111,7 @@ def ensure_checkpoint(
     path = Path(checkpoint_path)
     if path.exists():
         return path
-    if path.suffix.lower() == ".onnx" and path.name in ("yoho_biomech.onnx", "yoho_v0_3.onnx"):
+    if path.suffix.lower() == ".onnx" and path.name == "yoho_biomech.onnx":
         return _download_first_available(path, download_urls)
     raise FileNotFoundError(f"Checkpoint not found: {path}")
 
