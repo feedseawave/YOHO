@@ -115,6 +115,11 @@ def test_app_weight_sha256_verification() -> None:
             tampered = True
         assert tampered, "Tampered official weight file must raise ValueError"
 
+    # Inference and export code paths must never use unsafe pickle deserialization
+    for rel in ("src/app.py", "src/export_onnx.py"):
+        src_txt = (PROJECT_ROOT / rel).read_text(encoding="utf-8")
+        assert "weights_only=False" not in src_txt, f"Unsafe torch.load(weights_only=False) found in {rel}"
+
 
 def test_repo_privacy_and_english_purity() -> None:
     skip_dirs = {".git", ".venv", "venv", "__pycache__", "data", "outputs", "models", "node_modules"}

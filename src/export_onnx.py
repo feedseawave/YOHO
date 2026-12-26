@@ -214,7 +214,7 @@ def _load_checkpoint_state_and_meta(checkpoint_path: Path) -> Tuple[dict, dict]:
         return load_file(str(checkpoint_path), device="cpu"), meta
     import torch
 
-    ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
     return ckpt["model_state_dict"], ckpt
 
 

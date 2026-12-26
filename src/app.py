@@ -254,7 +254,7 @@ class _YOHOPureOnnxDetector:
                     backbone = DET_BACKBONE
                     state_dict = load_file(str(det_path), device="cpu")
                 else:
-                    ckpt = torch.load(det_path, map_location="cpu", weights_only=False)
+                    ckpt = torch.load(det_path, map_location="cpu", weights_only=True)
                     backbone = ckpt.get("backbone_name", DET_BACKBONE)
                     fpn_dim = int(ckpt.get("fpn_dim", 96))
                     self.det_size = int(ckpt.get("img_size", DET_IMG_SIZE))
@@ -475,7 +475,7 @@ class GraspErgonomicsPredictor:
                 backbone_name = DEFAULT_BACKBONE
                 state_dict = load_file(str(self.checkpoint_path), device="cpu")
             else:
-                ckpt = torch.load(self.checkpoint_path, map_location="cpu", weights_only=False)
+                ckpt = torch.load(self.checkpoint_path, map_location="cpu", weights_only=True)
                 self.img_size = int(ckpt.get("img_size", POSE_IMG_SIZE))
                 self.num_scores = int(ckpt.get("num_scores", 6))
                 head_dim = int(ckpt.get("head_dim", 128))
