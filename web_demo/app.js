@@ -311,7 +311,7 @@ async function fetchAssetWithCache(urls, label, basePct, spanPct) {
   for (const url of urls) {
     try {
       setStatus("loading", `Downloading ${label}...`, basePct);
-      const resp = await fetch(url);
+      const resp = await fetch(url, { credentials: "omit", referrerPolicy: "no-referrer" });
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const total = parseInt(resp.headers.get("content-length") || "0", 10);
       if (!resp.body) return new Uint8Array(await resp.arrayBuffer());

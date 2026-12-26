@@ -25,9 +25,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import cv2
-import gradio as gr
 import numpy as np
-import pandas as pd
 from PIL import Image
 
 from .biomechanics import (
@@ -71,16 +69,57 @@ DEFAULT_DET_ONNX_REL = Path("models/yoho_det.onnx")
 BIOMECH_RELEASE_URLS = (
     "https://huggingface.co/feedseawave/YOHO/resolve/main/yoho_biomech.onnx",
     "https://github.com/feedseawave/YOHO/releases/download/v1.0.0/yoho_biomech.onnx",
+    "https://huggingface.co/feedseawave/YOHO/resolve/main/yoho_biomech.safetensors",
+    "https://github.com/feedseawave/YOHO/releases/download/v1.0.0/yoho_biomech.safetensors",
 )
 DET_RELEASE_URLS = (
     "https://huggingface.co/feedseawave/YOHO/resolve/main/yoho_det.onnx",
     "https://github.com/feedseawave/YOHO/releases/download/v1.0.0/yoho_det.onnx",
+    "https://huggingface.co/feedseawave/YOHO/resolve/main/yoho_det.safetensors",
+    "https://github.com/feedseawave/YOHO/releases/download/v1.0.0/yoho_det.safetensors",
 )
 
+# Verified SHA-256 digests for official YOHO v1.0.0 release weights.
+EXPECTED_WEIGHT_SHA256: Dict[str, str] = {
+    "yoho_det.onnx": "27b5ae07ab5c5fdf923bc769cb57b9f55440d06e9d1ef4d5cc711cf0e9183ad2",
+    "yoho_biomech.onnx": "6fdb11fbef430b09b50573bdba99da4ec5359d2479b53590d20378c3c8ebbf80",
+    "yoho_det.safetensors": "5456a5b80de6d4d1190e589f4cb87ed2fe64968140d5f2bda42521eb2aa6f8c8",
+    "yoho_biomech.safetensors": "ea8633585a07a87fd5a8cf61eb0148d627842d6e61d065c08c2c24fa4a75908b",
+}
 
-def _download_first_available(dest: Path, urls: Tuple[str, ...]) -> Path:
-    """Atomically download an ONNX weight file from the first reachable mirror."""
+
+def compute_file_sha256(path: Path) -> str:
+    """Compute streaming SHA-256 hex digest of a local file."""
+    import hashlib
+
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def verify_weight_sha256(path: Path, expected_sha256: Optional[str] = None) -> str:
+    """Verify SHA-256 integrity for known official weights; raises ValueError on mismatch."""
+    expected = expected_sha256 if expected_sha256 is not None else EXPECTED_WEIGHT_SHA256.get(path.name)
+    actual = compute_file_sha256(path)
+    if expected is not None and actual.lower() != expected.lower():
+        raise ValueError(
+            f"SHA-256 integrity mismatch for {path.name}: expected {expected}, got {actual}"
+        )
+    return actual
+
+
+def _download_first_available(
+    dest: Path,
+    urls: Tuple[str, ...],
+    verify_sha256: bool = True,
+) -> Path:
+    """Atomically download a weight file from the first reachable mirror and verify SHA-256."""
+    expected = EXPECTED_WEIGHT_SHA256.get(dest.name) if verify_sha256 else None
     if dest.exists() and dest.stat().st_size > 100_000:
+        if expected is not None:
+            verify_weight_sha256(dest, expected)
         return dest
     import urllib.request
 
@@ -88,11 +127,14 @@ def _download_first_available(dest: Path, urls: Tuple[str, ...]) -> Path:
     tmp = dest.with_name(dest.name + ".part")
     last_exc: Optional[Exception] = None
     for url in urls:
-        if dest.name not in url:
+        if not url.endswith("/" + dest.name):
             continue
         try:
             print(f"[YOHO] Downloading {dest.name} from {url} ...")
             urllib.request.urlretrieve(url, str(tmp))
+            if expected is not None:
+                digest = verify_weight_sha256(tmp, expected)
+                print(f"[YOHO] Verified SHA-256 ({digest[:16]}...) for {dest.name}.")
             tmp.replace(dest)
             print(f"[YOHO] Saved {dest} ({dest.stat().st_size / 1024 / 1024:.2f} MB).")
             return dest
@@ -106,14 +148,28 @@ def _download_first_available(dest: Path, urls: Tuple[str, ...]) -> Path:
 def ensure_checkpoint(
     checkpoint_path: str | Path = DEFAULT_BIOMECH_ONNX_REL,
     download_urls: Tuple[str, ...] = BIOMECH_RELEASE_URLS,
+    verify_sha256: bool = True,
 ) -> Path:
-    """Return local biomech checkpoint path, auto-downloading pretrained YOHO ONNX if absent."""
+    """Return local biomech checkpoint path, auto-downloading & verifying official YOHO weights if absent."""
     path = Path(checkpoint_path)
     if path.exists():
+        if verify_sha256 and path.name in EXPECTED_WEIGHT_SHA256:
+            verify_weight_sha256(path)
         return path
-    if path.suffix.lower() == ".onnx" and path.name == "yoho_biomech.onnx":
-        return _download_first_available(path, download_urls)
+    if path.name in ("yoho_biomech.onnx", "yoho_biomech.safetensors"):
+        return _download_first_available(path, download_urls, verify_sha256=verify_sha256)
     raise FileNotFoundError(f"Checkpoint not found: {path}")
+
+
+def _read_safetensors_metadata(path: Path) -> Dict[str, str]:
+    """Read lightweight JSON __metadata__ from a .safetensors header without loading tensor payloads."""
+    try:
+        from safetensors import safe_open  # type: ignore
+
+        with safe_open(str(path), framework="pt", device="cpu") as f:
+            return dict(f.metadata() or {})
+    except Exception:
+        return {}
 
 
 def _to_nchw_imagenet(img_rgb: np.ndarray) -> np.ndarray:
@@ -141,17 +197,22 @@ def _strain_to_rgb(strain: float) -> Tuple[int, int, int]:
 
 
 class _YOHOPureOnnxDetector:
-    """Pure-ONNX Stage-1 `hand` + `device` detector (`yoho_det.onnx`) with tight-border rescue pass."""
+    """Stage-1 `hand` + `device` detector (`yoho_det.onnx` or `yoho_det.safetensors`) with tight-border rescue pass."""
 
     def __init__(
         self,
         det_onnx_path: Optional[str | Path] = None,
         hand_thresh: float = 0.34,
         device_thresh: float = 0.30,
+        device: Optional[str] = None,
+        verify_sha256: bool = True,
     ) -> None:
         self.hand_thresh = hand_thresh
         self.device_thresh = device_thresh
         self.session = None
+        self.torch_model = None
+        self.torch_device = None
+        self.backend = "onnx"
         self.det_size = DET_IMG_SIZE
 
         if det_onnx_path is None:
@@ -159,30 +220,74 @@ class _YOHOPureOnnxDetector:
         det_path = Path(det_onnx_path)
         if not det_path.exists():
             try:
-                _download_first_available(det_path, DET_RELEASE_URLS)
+                _download_first_available(det_path, DET_RELEASE_URLS, verify_sha256=verify_sha256)
             except Exception as exc:
                 print(f"[Warn] Stage-1 detector {det_path} unavailable ({exc}); will use single-stage fallback.")
                 return
+        elif verify_sha256 and det_path.name in EXPECTED_WEIGHT_SHA256:
+            verify_weight_sha256(det_path)
 
-        try:
-            import onnxruntime as ort  # type: ignore
+        suffix = det_path.suffix.lower()
+        if suffix == ".onnx":
+            try:
+                import onnxruntime as ort  # type: ignore
 
-            self.session = ort.InferenceSession(str(det_path), providers=["CPUExecutionProvider"])
-            in_shape = self.session.get_inputs()[0].shape
-            if len(in_shape) == 4 and isinstance(in_shape[2], int):
-                self.det_size = int(in_shape[2])
-        except Exception as exc:
-            print(f"[Warn] Failed to initialize Stage-1 ONNX detector ({exc}).")
+                self.session = ort.InferenceSession(str(det_path), providers=["CPUExecutionProvider"])
+                in_shape = self.session.get_inputs()[0].shape
+                if len(in_shape) == 4 and isinstance(in_shape[2], int):
+                    self.det_size = int(in_shape[2])
+            except Exception as exc:
+                print(f"[Warn] Failed to initialize Stage-1 ONNX detector ({exc}).")
+        elif suffix in (".safetensors", ".pt", ".pth"):
+            try:
+                import torch
+                from .detector import DET_BACKBONE, YOHODetectorNet
+
+                self.backend = "torch"
+                self.torch_device = torch.device(device if device else ("cuda" if torch.cuda.is_available() else "cpu"))
+                if suffix == ".safetensors":
+                    from safetensors.torch import load_file  # type: ignore
+
+                    meta = _read_safetensors_metadata(det_path)
+                    fpn_dim = int(meta.get("fpn_dim", 96))
+                    self.det_size = int(meta.get("img_size", DET_IMG_SIZE))
+                    backbone = DET_BACKBONE
+                    state_dict = load_file(str(det_path), device="cpu")
+                else:
+                    ckpt = torch.load(det_path, map_location="cpu", weights_only=False)
+                    backbone = ckpt.get("backbone_name", DET_BACKBONE)
+                    fpn_dim = int(ckpt.get("fpn_dim", 96))
+                    self.det_size = int(ckpt.get("img_size", DET_IMG_SIZE))
+                    state_dict = ckpt["model_state_dict"]
+
+                model = YOHODetectorNet(
+                    backbone_name=backbone,
+                    pretrained=False,
+                    fpn_dim=fpn_dim,
+                    img_size=self.det_size,
+                )
+                model.load_state_dict(state_dict, strict=True)
+                self.torch_model = model.to(self.torch_device).eval()
+            except Exception as exc:
+                print(f"[Warn] Failed to initialize Stage-1 PyTorch/Safetensors detector ({exc}).")
 
     @property
     def available(self) -> bool:
-        return self.session is not None
+        return (self.session is not None) or (self.torch_model is not None)
 
     def _run_pass(self, img_rgb: np.ndarray) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-        assert self.session is not None
         lb_rgb, meta = letterbox_for_detector(img_rgb, det_size=self.det_size)
-        in_name = self.session.get_inputs()[0].name
-        raw = self.session.run(None, {in_name: _to_nchw_imagenet(lb_rgb)})[0]
+        inp = _to_nchw_imagenet(lb_rgb)
+        if self.backend == "onnx":
+            assert self.session is not None
+            in_name = self.session.get_inputs()[0].name
+            raw = self.session.run(None, {in_name: inp})[0]
+        else:
+            import torch
+
+            assert self.torch_model is not None and self.torch_device is not None
+            with torch.no_grad():
+                raw = self.torch_model(torch.from_numpy(inp).to(self.torch_device)).float().cpu().numpy()
         return decode_detector_outputs(
             raw,
             meta,
@@ -327,8 +432,11 @@ class GraspErgonomicsPredictor:
         calibrator_path: Optional[str | Path] = None,
         device: Optional[str] = None,
         presence_threshold: float = 0.48,
+        verify_sha256: bool = True,
     ) -> None:
         self.checkpoint_path = Path(checkpoint_path)
+        if verify_sha256 and self.checkpoint_path.exists() and self.checkpoint_path.name in EXPECTED_WEIGHT_SHA256:
+            verify_weight_sha256(self.checkpoint_path)
         self.backend = "onnx" if self.checkpoint_path.suffix.lower() == ".onnx" else "torch"
         self.img_size = 256
         self.ort_session = None
@@ -355,18 +463,36 @@ class GraspErgonomicsPredictor:
             from .model import DEFAULT_BACKBONE, POSE_IMG_SIZE, GraspErgonomicsNet
 
             self.device = torch.device(device if device else ("cuda" if torch.cuda.is_available() else "cpu"))
-            ckpt = torch.load(self.checkpoint_path, map_location=self.device, weights_only=False)
-            self.img_size = int(ckpt.get("img_size", POSE_IMG_SIZE))
-            self.num_scores = int(ckpt.get("num_scores", 6))
+            if self.checkpoint_path.suffix.lower() == ".safetensors":
+                from safetensors.torch import load_file  # type: ignore
+
+                meta = _read_safetensors_metadata(self.checkpoint_path)
+                self.img_size = int(meta.get("img_size", POSE_IMG_SIZE))
+                self.num_scores = int(meta.get("num_scores", 6))
+                head_dim = int(meta.get("head_dim", 128))
+                spatial_size = int(meta.get("spatial_size", 64))
+                simcc_bins = int(meta.get("simcc_bins", 512))
+                backbone_name = DEFAULT_BACKBONE
+                state_dict = load_file(str(self.checkpoint_path), device="cpu")
+            else:
+                ckpt = torch.load(self.checkpoint_path, map_location="cpu", weights_only=False)
+                self.img_size = int(ckpt.get("img_size", POSE_IMG_SIZE))
+                self.num_scores = int(ckpt.get("num_scores", 6))
+                head_dim = int(ckpt.get("head_dim", 128))
+                spatial_size = int(ckpt.get("spatial_size", 64))
+                simcc_bins = int(ckpt.get("simcc_bins", 512))
+                backbone_name = ckpt.get("backbone_name", DEFAULT_BACKBONE)
+                state_dict = ckpt["model_state_dict"]
+
             self.model = GraspErgonomicsNet(
-                backbone_name=ckpt.get("backbone_name", DEFAULT_BACKBONE),
+                backbone_name=backbone_name,
                 pretrained=False,
-                head_dim=int(ckpt.get("head_dim", 128)),
+                head_dim=head_dim,
                 num_scores=self.num_scores,
-                spatial_size=int(ckpt.get("spatial_size", 64)),
-                simcc_bins=int(ckpt.get("simcc_bins", 512)),
+                spatial_size=spatial_size,
+                simcc_bins=simcc_bins,
             )
-            self.model.load_state_dict(ckpt["model_state_dict"])
+            self.model.load_state_dict(state_dict, strict=True)
             self.model.to(self.device).eval()
             self.is_v1_biomech = True
             self.has_presence_head = True
@@ -377,9 +503,23 @@ class GraspErgonomicsPredictor:
                 self.calibrator = json.load(f)
 
         if det_checkpoint_path is None:
-            cand_sibling = self.checkpoint_path.parent / "yoho_det.onnx"
-            det_checkpoint_path = cand_sibling if cand_sibling.exists() else (Path(__file__).resolve().parents[1] / DEFAULT_DET_ONNX_REL)
-        self.detector = _YOHOPureOnnxDetector(det_onnx_path=det_checkpoint_path)
+            if self.checkpoint_path.suffix.lower() == ".safetensors":
+                cand_st = self.checkpoint_path.parent / "yoho_det.safetensors"
+                cand_onnx = self.checkpoint_path.parent / "yoho_det.onnx"
+                if cand_st.exists():
+                    det_checkpoint_path = cand_st
+                elif cand_onnx.exists():
+                    det_checkpoint_path = cand_onnx
+                else:
+                    det_checkpoint_path = Path(__file__).resolve().parents[1] / DEFAULT_DET_ONNX_REL
+            else:
+                cand_sibling = self.checkpoint_path.parent / "yoho_det.onnx"
+                det_checkpoint_path = cand_sibling if cand_sibling.exists() else (Path(__file__).resolve().parents[1] / DEFAULT_DET_ONNX_REL)
+        self.detector = _YOHOPureOnnxDetector(
+            det_onnx_path=det_checkpoint_path,
+            device=device,
+            verify_sha256=verify_sha256,
+        )
 
     def _forward_crop(
         self, crop_rgb: np.ndarray
@@ -980,7 +1120,9 @@ MODE_CHOICES = [
 ]
 
 
-def build_gradio_demo(predictor: GraspErgonomicsPredictor) -> gr.Blocks:
+def build_gradio_demo(predictor: GraspErgonomicsPredictor) -> Any:
+    import gradio as gr
+    import pandas as pd
     def run_single(
         image: Optional[Image.Image],
         device_mass_g: float,
@@ -1086,10 +1228,11 @@ def build_gradio_demo(predictor: GraspErgonomicsPredictor) -> gr.Blocks:
 
 
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Launch YOHO v1.0 Pure-ONNX Musculoskeletal Grasp Evaluator")
+    p = argparse.ArgumentParser(description="Launch YOHO v1.0 Pure-ONNX / Safetensors Musculoskeletal Grasp Evaluator")
     p.add_argument("--checkpoint", type=str, default=str(DEFAULT_BIOMECH_ONNX_REL))
     p.add_argument("--det-checkpoint", type=str, default=None)
     p.add_argument("--calibrator", type=str, default=None)
+    p.add_argument("--skip-hash-check", action="store_true", help="Skip SHA-256 verification for custom locally retrained weights")
     p.add_argument("--share", action="store_true")
     p.add_argument("--port", type=int, default=7860)
     return p.parse_args()
@@ -1097,7 +1240,13 @@ def parse_args() -> argparse.Namespace:
 
 if __name__ == "__main__":
     args = parse_args()
-    ckpt_path = ensure_checkpoint(args.checkpoint)
-    predictor = GraspErgonomicsPredictor(ckpt_path, det_checkpoint_path=args.det_checkpoint, calibrator_path=args.calibrator)
+    verify = not args.skip_hash_check
+    ckpt_path = ensure_checkpoint(args.checkpoint, verify_sha256=verify)
+    predictor = GraspErgonomicsPredictor(
+        ckpt_path,
+        det_checkpoint_path=args.det_checkpoint,
+        calibrator_path=args.calibrator,
+        verify_sha256=verify,
+    )
     app = build_gradio_demo(predictor)
     app.launch(server_port=args.port, share=args.share)

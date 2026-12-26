@@ -3,10 +3,20 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="referrer" content="strict-origin-when-cross-origin" />
+  <meta
+    http-equiv="Content-Security-Policy"
+    content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval' https://cdn.jsdelivr.net/npm/onnxruntime-web@1.21.0/dist/ blob:; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' https://huggingface.co https://*.hf.co https://*.huggingface.co https://cdn.jsdelivr.net/npm/onnxruntime-web@1.21.0/dist/ blob: data:; object-src 'none'; base-uri 'none'; form-action 'self'"
+  />
   <title>YOHO — Musculoskeletal Grasp Mechanics</title>
   <meta name="description" content="100% Pure-ONNX WebGPU & WASM client-side 39-muscle MyoHand %MVC recruitment, Newtonian tipping torque (N·m), live webcam tracking, and mass-discomfort threshold sweep." />
   <link rel="stylesheet" href="style.css?v=1.1.0" />
-  <script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.21.0/dist/ort.webgpu.min.js"></script>
+  <script
+    src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.21.0/dist/ort.webgpu.min.js"
+    integrity="sha384-8yB7cgdjPWHEwbXDOCkpKwoc5reLzhgb5d/x1SjOP2u3/ISOWaSkqZkLs7lzP3ND"
+    crossorigin="anonymous"
+    referrerpolicy="no-referrer"
+  ></script>
 </head>
 <body>
   <input id="fileInput" type="file" accept="image/*" hidden />

@@ -203,6 +203,21 @@ def save_clean_safetensors(model, output_path: Path, metadata: dict) -> Path | N
     return st_path
 
 
+def _load_checkpoint_state_and_meta(checkpoint_path: Path) -> Tuple[dict, dict]:
+    """Load state_dict + metadata from either a zero-pickle .safetensors file or a PyTorch .pt checkpoint."""
+    if checkpoint_path.suffix.lower() == ".safetensors":
+        from safetensors import safe_open  # type: ignore
+        from safetensors.torch import load_file  # type: ignore
+
+        with safe_open(str(checkpoint_path), framework="pt", device="cpu") as f:
+            meta = dict(f.metadata() or {})
+        return load_file(str(checkpoint_path), device="cpu"), meta
+    import torch
+
+    ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    return ckpt["model_state_dict"], ckpt
+
+
 def export_detector_to_onnx(
     checkpoint_path: str | Path,
     output_path: str | Path,
@@ -217,13 +232,13 @@ def export_detector_to_onnx(
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
-    ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    state_dict, ckpt = _load_checkpoint_state_and_meta(checkpoint_path)
     backbone = ckpt.get("backbone_name", DET_BACKBONE)
     fpn_dim = int(ckpt.get("fpn_dim", 96))
     img_size = int(ckpt.get("img_size", DET_IMG_SIZE))
 
     model = YOHODetectorNet(backbone_name=backbone, pretrained=False, fpn_dim=fpn_dim, img_size=img_size)
-    model.load_state_dict(ckpt["model_state_dict"])
+    model.load_state_dict(state_dict, strict=True)
     model.eval()
     total_params, _ = model.count_parameters()
 
@@ -289,7 +304,7 @@ def export_to_onnx(
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
-    ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    state_dict, ckpt = _load_checkpoint_state_and_meta(checkpoint_path)
     backbone = ckpt.get("backbone_name", DEFAULT_BACKBONE)
     head_dim = int(ckpt.get("head_dim", 128))
     num_scores = int(ckpt.get("num_scores", 6))
@@ -305,7 +320,7 @@ def export_to_onnx(
         spatial_size=spatial_size,
         simcc_bins=simcc_bins,
     )
-    model.load_state_dict(ckpt["model_state_dict"])
+    model.load_state_dict(state_dict, strict=True)
     model.eval()
     total_params, _ = model.count_parameters()
 

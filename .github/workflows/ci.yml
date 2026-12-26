@@ -1,0 +1,103 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  python-tests:
+    name: Python Biomechanics, Security & Privacy Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install lightweight CPU test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install numpy scipy opencv-python-headless pillow onnx onnxruntime pytest
+
+      - name: Syntax-check all Python modules
+        run: python -m compileall -q src scripts tests
+
+      - name: Run unit, biomechanics, security, and privacy tests
+        run: pytest -v tests/
+
+  web-demo-checks:
+    name: Web Demo Syntax & MyoHand JS Solver Checks
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Syntax-check browser ES modules
+        run: |
+          node --check web_demo/app.js
+          node --check web_demo/myohand_solver.js
+
+      - name: Smoke-test MyoHand 39-muscle JS solver
+        run: |
+          node --input-type=module -e '
+            import {
+              solveDeviceComMechanics,
+              assessDiscomfortRisk,
+              sweepMassThresholds,
+            } from "./web_demo/myohand_solver.js";
+            const mLow = solveDeviceComMechanics({ overhangRatio: 0.08, widthRatio: 0.95, isLandscape: false, massG: 140 });
+            const mHigh = solveDeviceComMechanics({ overhangRatio: 0.32, widthRatio: 0.95, isLandscape: false, massG: 350 });
+            if (!(mHigh.tippingTorqueNm > mLow.tippingTorqueNm && mHigh.devicePeakMvcPct > mLow.devicePeakMvcPct)) {
+              throw new Error("Expected tipping torque and %MVC to increase with mass & overhang");
+            }
+            const rLow = assessDiscomfortRisk({
+              peakMvcPct: mLow.devicePeakMvcPct,
+              tippingTorqueNm: mLow.tippingTorqueNm,
+              requiredGripForceN: mLow.requiredGripForceN,
+              maxJointStrain: 0.25,
+              groupMvc: mLow.deviceGroupMvc,
+            });
+            const rHigh = assessDiscomfortRisk({
+              peakMvcPct: Math.max(mHigh.devicePeakMvcPct, 30.0),
+              tippingTorqueNm: mHigh.tippingTorqueNm,
+              requiredGripForceN: mHigh.requiredGripForceN,
+              maxJointStrain: 0.65,
+              groupMvc: mHigh.deviceGroupMvc,
+            });
+            if (rLow.level !== "safe" || rHigh.level !== "discomfort") {
+              throw new Error(`Unexpected risk levels: ${rLow.level} / ${rHigh.level}`);
+            }
+            const sw = sweepMassThresholds((g) => {
+              const m = solveDeviceComMechanics({ overhangRatio: 0.28, widthRatio: 0.95, isLandscape: false, massG: g });
+              return assessDiscomfortRisk({
+                peakMvcPct: m.devicePeakMvcPct,
+                tippingTorqueNm: m.tippingTorqueNm,
+                requiredGripForceN: m.requiredGripForceN,
+                maxJointStrain: 0.35,
+                groupMvc: m.deviceGroupMvc,
+              });
+            });
+            if (!(sw.sustainedLimitG !== null && sw.discomfortOnsetG !== null && sw.discomfortOnsetG > sw.sustainedLimitG)) {
+              throw new Error(`Unexpected mass sweep breakpoints: ${JSON.stringify(sw)}`);
+            }
+            console.log("[PASS] MyoHand JS solver:", JSON.stringify({
+              lowTorque: Number(mLow.tippingTorqueNm.toFixed(4)),
+              highTorque: Number(mHigh.tippingTorqueNm.toFixed(4)),
+              sweep: sw,
+            }));
+          '
