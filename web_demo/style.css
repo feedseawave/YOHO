@@ -1099,6 +1099,70 @@ kbd {
   color: var(--muted);
 }
 
+.fatigue-mode-tag {
+  font-family: var(--mono);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--mat);
+  color: var(--ink-2);
+  border: 1px solid var(--line);
+}
+
+.fatigue-mode-tag.live {
+  background: var(--bad-bg);
+  color: var(--bad);
+  border-color: var(--bad-bd);
+}
+
+.fatigue-stats {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.fatigue-stat {
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 6px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.fatigue-canvas-wrap {
+  background: #fafaf8;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 4px;
+  overflow: hidden;
+}
+
+#fatigueCanvas {
+  width: 100%;
+  height: 92px;
+  display: block;
+}
+
+.fatigue-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.fatigue-speed-label {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--muted);
+  margin-right: 2px;
+}
+
 .meta-row {
   margin-top: 10px;
   font-family: var(--mono);
@@ -1223,6 +1287,14 @@ kbd {
 .chip.high { color: var(--bad); background: var(--bad-bg); border-color: var(--bad-bd); }
 .chip.mid  { color: var(--warn); background: var(--warn-bg); border-color: var(--warn-bd); }
 .chip.low  { color: var(--good); background: var(--good-bg); border-color: var(--good-bd); }
+
+.contact-chips {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.chip.contact-on  { color: #0369a1; background: #e0f2fe; border-color: #7dd3fc; font-weight: 600; }
+.chip.contact-off { color: var(--muted); background: var(--bg); border-color: var(--line); }
 
 .notes {
   padding-left: 17px;

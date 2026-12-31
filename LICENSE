@@ -25,13 +25,19 @@ DATASET & PRETRAINED WEIGHTS NOTICE
 ===============================================================================
 All source code in this repository is licensed under the MIT License above.
 
-YOHO v1.0 pretrained model weights (`yoho_det.onnx`, `yoho_biomech.onnx`,
+YOHO v2.0 pretrained model weights (`yoho_det.onnx`, `yoho_biomech.onnx`,
 `yoho_det.safetensors`, `yoho_biomech.safetensors`) were trained on
 academic research datasets whose terms restrict downstream weights:
 - FreiHAND (Zimmermann et al., ICCV 2019, University of Freiburg):
   strictly research and non-commercial use only.
 - COCO-WholeBody v1.0 (Jin et al., ECCV 2020) over MS COCO 2017 images
   (Lin et al., ECCV 2014): CC-BY-NC-4.0 / research non-commercial terms.
+- DexYCB (Chao et al., CVPR 2021, NVIDIA Research; streamed via
+  `pyxploiter/HandMvNet-DexYCB-MV` using pure-MIT code without `dex-ycb-toolkit`
+  or redistributed MANO `.pkl` files): CC BY-NC 4.0 (research / non-commercial).
+
+Public zero-shot sEMG benchmark (`scripts/bench_semg_validation.py`) uses
+PhysioNet Hyser v2.0.0 (Jiang et al., IEEE TNSRE 2021) under ODC-By v1.0.
 
 Commercial use of released weights is prohibited unless retrained exclusively
 on commercially licensed or proprietary datasets.
@@ -39,8 +45,9 @@ on commercially licensed or proprietary datasets.
 ===============================================================================
 BIOMECHANICAL PARAMETERS, BACKBONES & RUNTIME ATTRIBUTIONS
 ===============================================================================
-YOHO v1.0 requires ZERO MediaPipe, ZERO TFLite, and ZERO PyTorch at runtime
-(100% pure ONNX via `onnxruntime` / `onnxruntime-web` + pure NumPy/JS solver):
+YOHO v2.0 runs on 100% pure ONNX (`onnxruntime` / `onnxruntime-web`) + pure
+NumPy / JavaScript Exact-BPP MyoHand solver (no PyTorch or external pose SDK
+required at inference time):
 
 - Musculoskeletal Anatomical Tables (`src/biomechanics.py`, `web_demo/myohand_solver.js`):
   23-DoF x 39-Muscle peak isometric forces (`F_max`), tendon length ranges, and

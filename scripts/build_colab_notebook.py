@@ -1,11 +1,12 @@
-"""Build a single self-contained pure-English Google Colab notebook for YOHO v1.0.
+"""Build a single self-contained pure-English Google Colab notebook for YOHO v2.0.
 
-When run on Google Colab, this notebook writes all v1.0 `src/` and `scripts/` modules
-into `/content/YOHO`, downloads FreiHAND + COCO 2017 + COCO-WholeBody v1.0, computes
-23-DoF x 39-Muscle MyoHand static-equilibrium labels and offline 3D distillation crops,
-trains both Stage-1 (`yoho_det.onnx`, 4.58M) and Stage-2 (`yoho_biomech.onnx`, 10.76M
-ConvNeXt-Pico + 64x64 FPN + 512-bin SimCC) models, exports single-file FP32 ONNX weights
-with zero MediaPipe runtime dependencies, and optionally launches the Gradio UI.
+When run on Google Colab, this notebook writes all v2.0 `src/` and `scripts/` modules
+into `/content/YOHO`, downloads FreiHAND + COCO 2017 + COCO-WholeBody v1.0 + DexYCB-MV,
+computes Exact-BPP 23-DoF x 39-Muscle MyoHand static-equilibrium labels and offline 3D
+distillation crops, trains both Stage-1 (`yoho_det.onnx`, 4.58M class-decoupled 10-col)
+and Stage-2 (`yoho_biomech.onnx`, 10.83M ConvNeXt-Pico + 512-bin SimCC + 3D + Contact
++ Gravity Pitch), runs 4-suite + end-to-end evaluation, exports single-file ONNX &
+Safetensors weights, and optionally launches the Gradio UI.
 """
 
 from __future__ import annotations
@@ -23,12 +24,15 @@ EMBED_FILES = [
     "src/detector.py",
     "src/phone_aug.py",
     "src/dataset.py",
+    "src/datasets_v2.py",
     "src/model.py",
     "src/train.py",
     "src/export_onnx.py",
     "src/calibrate.py",
     "src/app.py",
     "scripts/h100_train_v1.py",
+    "scripts/eval_end_to_end.py",
+    "scripts/train_v2.py",
 ]
 
 
@@ -55,11 +59,11 @@ def _code_cell(code: str) -> dict:
 def build_notebook() -> Path:
     cells = [
         _md_cell(
-            """# YOHO (You Only Hold Once) v1.0 — Pure-ONNX Musculoskeletal Grasp Ergonomics
+            """# YOHO (You Only Hold Once) v2.0 — Pure-ONNX Musculoskeletal Grasp Ergonomics
 
-- **100% MediaPipe-Free Pure-ONNX Runtime**: Trains two self-contained ONNX models — **Stage-1 `yoho_det.onnx`** (`4.58M` MobileNetV3-Large + BiFPN/PANet QFL+GIoU hand & device detector) and **Stage-2 `yoho_biomech.onnx`** (`10.76M` ConvNeXt-Pico + `64x64` FPN + `512`-bin SimCC sub-pixel 2D/3D pose & musculoskeletal load network).
-- **23-DoF x 39-Muscle MyoHand Biomechanics**: Uses exact anatomical force & moment-arm tables from `MyoSuite / myo_sim` (OpenSim MoBL-ARMS, Apache 2.0) to solve Crowninshield-Brand minimum-fatigue `%MVC` muscle recruitment and Newtonian tipping torque (`N*m`).
-- **Self-Contained Workflow**: Running the cells below writes all v1.0 modules into `/content/YOHO`, prepares FreiHAND + COCO-WholeBody, runs offline distillation and two-stage training, exports both FP32 ONNX models, and optionally launches the Gradio UI."""
+- **100% Pure-ONNX Runtime**: Trains two self-contained ONNX + Safetensors models — **Stage-1 `yoho_det.onnx`** (`4.58M` Class-Decoupled MobileNetV3-Large + BiFPN/PANet 10-col QFL+GIoU hand & device detector) and **Stage-2 `yoho_biomech.onnx`** (`10.83M` ConvNeXt-Pico + `64x64` FPN + `512`-bin SimCC + 2D-aligned 3D refinement + 5-finger contact + 3D gravity pitch).
+- **Exact-BPP 23-DoF x 39-Muscle MyoHand Biomechanics**: Uses exact anatomical force & moment-arm tables from `MyoSuite / myo_sim` (OpenSim MoBL-ARMS, Apache 2.0) to solve Crowninshield-Brand minimum-fatigue `%MVC` muscle recruitment via Exact Active-Set Block Principal Pivoting (`KKT ~ 1e-16`), modulated by 5-finger object contact and 3D viewing pitch.
+- **Self-Contained Zero-Leakage Workflow**: Running the cells below writes all v2.0 modules into `/content/YOHO`, prepares FreiHAND (8-cam contiguous split) + COCO-WholeBody (`is_val=True` clean val) + DexYCB-MV (`CC BY-NC 4.0`, pure-MIT streaming), trains Stage 1 & Stage 2, runs 4-suite + end-to-end evaluation, exports sanitized ONNX & Safetensors, and optionally launches the Gradio UI."""
         ),
         _code_cell(
             """# 1. Check GPU environment and initialize working directory
@@ -77,7 +81,7 @@ print('Work dir:', os.getcwd())"""
         _code_cell(
             """# 2. Install dependencies (mediapipe is installed ONLY for offline training-time 3D teacher distillation)
 !apt-get -qq update && apt-get -qq install -y aria2 unzip
-!pip install -q timm onnx onnxscript onnxruntime gradio opencv-python-headless scipy scikit-learn pandas matplotlib tqdm gdown mediapipe"""
+!pip install -q timm onnx onnxscript onnxruntime safetensors huggingface_hub gradio opencv-python-headless scipy scikit-learn pandas matplotlib tqdm gdown mediapipe"""
         ),
     ]
 
@@ -87,7 +91,7 @@ print('Work dir:', os.getcwd())"""
 
     cells.extend([
         _code_cell(
-            """# 3. Quick option: verify the 23-DoF x 39-Muscle MyoHand solver & Newtonian mass scaling
+            """# 3. Quick option: verify Exact-BPP 23-DoF x 39-Muscle MyoHand solver & Newtonian mass scaling
 import numpy as np
 from src.biomechanics import DeviceMechanicsSpec, evaluate_hand_ergonomics
 
@@ -110,42 +114,44 @@ for mass_g in (140.0, 200.0, 350.0, 520.0):
           f'Torque={ev.tipping_torque_nm:.4f} N*m | Clamp={ev.required_grip_force_n:.2f} N | Peak={ev.peak_mvc_pct:.1f}% MVC')"""
         ),
         _code_cell(
-            """# 4. Full YOHO v1.0 Dataset Prep + Offline 3D/MyoHand Distillation + Stage 1 & Stage 2 Training + ONNX Export
-# Adjust batch sizes & epochs for your Colab GPU (T4: bs=96, L4/A100: bs=128-192, H100: bs=192-256).
-OUTPUT_DIR = '/content/yoho_v1_out'
+            """# 4. Full YOHO v2.0 Dataset Prep + Offline Distillation + DexYCB-MV + Stage 1 & Stage 2 Training + Eval + Export
+# Adjust batch sizes for your Colab GPU (T4: bs=64/80, L4/A100: bs=128-192, H100: bs=192-256).
+OUTPUT_DIR = '/content/yoho_v2_out'
 
-!python -u scripts/h100_train_v1.py \\
+!python -u scripts/train_v2.py \\
     --data-root /content/data \\
     --output-dir {OUTPUT_DIR} \\
     --det-epochs 14 \\
-    --det-batch-size 96 \\
+    --det-batch-size 64 \\
     --biomech-epochs 16 \\
-    --biomech-batch-size 96 \\
-    --max-wild-crops 48000 \\
-    --freihand-bg-versions 3 \\
+    --biomech-batch-size 80 \\
+    --max-wild-crops 38000 \\
+    --freihand-bg-versions 2 \\
+    --dexycb-max-train 30000 \\
     --stage all"""
         ),
         _code_cell(
-            """# 5. Inspect summary metrics across FreiHAND Unseen Test, COCO-WholeBody Wild Val, and Stage-1 Detector Val
+            """# 5. Inspect 4-suite + end-to-end leakage-free metrics and exported weights
 import json
 from pathlib import Path
 
-metrics_p = Path('/content/yoho_v1_out/metrics_v1.json')
+metrics_p = Path('/content/yoho_v2_out/metrics_v2.json')
 if metrics_p.exists():
     print(json.dumps(json.loads(metrics_p.read_text()), indent=2))
-!ls -lh /content/yoho_v1_out/*.onnx"""
+!ls -lh /content/yoho_v2_out/*.onnx /content/yoho_v2_out/*.safetensors"""
         ),
         _code_cell(
-            """# 6. Launch the 100% MediaPipe-free Gradio UI (or download both ONNX files)
+            """# 6. Launch the Pure-ONNX Gradio UI (or download exported ONNX / Safetensors weights)
 # from google.colab import files
-# files.download('/content/yoho_v1_out/yoho_det.onnx')
-# files.download('/content/yoho_v1_out/yoho_biomech.onnx')
+# files.download('/content/yoho_v2_out/yoho_det.onnx')
+# files.download('/content/yoho_v2_out/yoho_biomech.onnx')
 
 from src.app import GraspErgonomicsPredictor, build_gradio_demo
 
 predictor = GraspErgonomicsPredictor(
-    checkpoint_path='/content/yoho_v1_out/yoho_biomech.onnx',
-    det_checkpoint_path='/content/yoho_v1_out/yoho_det.onnx',
+    checkpoint_path='/content/yoho_v2_out/yoho_biomech.onnx',
+    det_checkpoint_path='/content/yoho_v2_out/yoho_det.onnx',
+    verify_sha256=False,
 )
 demo = build_gradio_demo(predictor)
 demo.launch(share=True, debug=False)"""
@@ -166,7 +172,7 @@ demo.launch(share=True, debug=False)"""
 
     out_path = PROJECT_ROOT / "colab_train_and_demo.ipynb"
     out_path.write_text(json.dumps(nb, indent=1, ensure_ascii=False), encoding="utf-8")
-    print(f"[Build] Wrote pure-English v1.0 notebook ({len(cells)} cells) -> {out_path}")
+    print(f"[Build] Wrote pure-English v2.0 notebook ({len(cells)} cells) -> {out_path}")
     return out_path
 
 

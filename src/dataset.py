@@ -12,6 +12,7 @@ Key v1.0 upgrades:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -24,6 +25,8 @@ from PIL import Image
 from torch.utils.data import Dataset
 from torchvision import transforms
 from tqdm import tqdm
+
+from . import biomechanics as _biomechanics_mod
 
 from .ergonomics import evaluate_hand_ergonomics, normalize_hand_3d
 from .model import POSE_IMG_SIZE
@@ -100,21 +103,55 @@ def map_crop_uv_to_image(uv_norm: np.ndarray, crop_meta: Dict[str, float]) -> np
     return out
 
 
+def _biomechanics_source_sha256() -> str:
+    return hashlib.sha256(Path(_biomechanics_mod.__file__).read_bytes()).hexdigest()
+
+
+def split_freihand_pose_ids(num_unique: int, split: str) -> List[int]:
+    """Contiguous, non-cyclic, 8-camera-aligned split preventing cross-subject & multi-view leakage.
+
+    FreiHAND consists of `num_unique // 8` (4,070) synchronized 8-camera capture instants arranged
+    sequentially across 24 subjects. Aligning contiguous train (80%) / val (10%) / test (10%)
+    boundaries to multiples of 8 guarantees zero shared capture instants across splits and
+    minimizes subject overlap compared to periodic modulo-10 interleaving.
+    """
+    assert split in ("train", "val", "test"), f"Invalid split: {split}"
+    num_scenes = num_unique // 8
+    train_end = int(num_scenes * 0.8) * 8
+    val_end = int(num_scenes * 0.9) * 8
+    if split == "train":
+        return list(range(0, train_end))
+    if split == "val":
+        return list(range(train_end, val_end))
+    return list(range(val_end, num_unique))
+
+
 def build_or_load_ergonomics_cache(
     data_root: str | Path,
     cache_path: Optional[str | Path] = None,
 ) -> Dict[str, np.ndarray]:
-    """Compute (or load cached) YOHO v1.0 MyoHand 39-muscle labels for all 32,560 FreiHAND poses."""
+    """Compute (or load version-verified cached) YOHO MyoHand 39-muscle labels for all 32,560 FreiHAND poses."""
     data_root = Path(data_root)
     if cache_path is None:
         cache_path = data_root / "freihand_ergonomics_v1_myohand_cache.npz"
     else:
         cache_path = Path(cache_path)
 
+    bio_sha = _biomechanics_source_sha256()
     if cache_path.exists():
-        loaded = np.load(cache_path)
-        if "scores" in loaded and "muscle_mvc" in loaded and loaded["scores"].shape[1] == 6:
-            return {k: loaded[k] for k in loaded.files}
+        loaded = np.load(cache_path, allow_pickle=False)
+        cached_sha = str(loaded["biomechanics_sha256"].item()) if "biomechanics_sha256" in loaded else ""
+        if (
+            "scores" in loaded
+            and "muscle_mvc" in loaded
+            and loaded["scores"].shape[1] == 6
+            and cached_sha == bio_sha
+        ):
+            return {k: loaded[k] for k in loaded.files if k != "biomechanics_sha256"}
+        print(
+            f"[Dataset] Invalidating stale MyoHand cache {cache_path.name} "
+            f"(cached biomechanics hash mismatch -> recomputing)."
+        )
 
     xyz_file = data_root / "training_xyz.json"
     k_file = data_root / "training_K.json"
@@ -150,15 +187,16 @@ def build_or_load_ergonomics_cache(
         "joint_strain": joint_strain,
         "joints_3d_norm": joints_3d_norm,
         "joints_2d_px": joints_2d_px,
+        "biomechanics_sha256": np.array(bio_sha),
     }
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(cache_path, **cache)
     print(
-        f"[Dataset] Cached {n} poses to {cache_path} | "
+        f"[Dataset] Cached {n} poses to {cache_path} (bio_sha={bio_sha[:10]}) | "
         f"Overall 0-10 mean={scores[:, 0].mean():.2f}, std={scores[:, 0].std():.2f} | "
         f"Mean group %MVC={muscle_mvc.mean():.1f}%"
     )
-    return cache
+    return {k: v for k, v in cache.items() if k != "biomechanics_sha256"}
 
 
 def _resolve_rgb_dir_and_format(data_root: Path) -> Tuple[Path, int]:
@@ -284,15 +322,7 @@ class FreiHANDErgonomicsDataset(Dataset):
         self.joints_2d_px = cache["joints_2d_px"]
 
         num_unique = len(self.scores)
-        pose_ids: List[int] = []
-        for pid in range(num_unique):
-            bucket = (pid // block_size) % 10
-            if split == "train" and bucket < 8:
-                pose_ids.append(pid)
-            elif split == "val" and bucket == 8:
-                pose_ids.append(pid)
-            elif split == "test" and bucket == 9:
-                pose_ids.append(pid)
+        pose_ids = split_freihand_pose_ids(num_unique, split)
 
         effective_versions = bg_versions if split == "train" else (bg_versions[0],)
         self.samples: List[Tuple[int, int]] = []
@@ -369,6 +399,7 @@ class FreiHANDErgonomicsDataset(Dataset):
                 "has_ergo_label": torch.tensor(0.0, dtype=torch.float32),
                 "has_handedness": torch.tensor(0.0, dtype=torch.float32),
                 "hand_presence": torch.tensor(0.0, dtype=torch.float32),
+                "presence_valid": torch.tensor(1.0, dtype=torch.float32),
                 "is_right": torch.tensor(1.0, dtype=torch.float32),
                 "joint_strain": torch.zeros(21, dtype=torch.float32),
                 "joints_3d": torch.zeros((21, 3), dtype=torch.float32),
@@ -378,16 +409,17 @@ class FreiHANDErgonomicsDataset(Dataset):
 
         # 2. Positive Stage-1-aligned hand-context crop branch
         use_phone = float(rng.random()) < self.phone_prob
+        src_rgb, src_uv, src_xyz = img_rgb, uv_px.copy(), xyz_norm.copy()
         if self.split == "train":
             exp_rng = (1.42, 2.40) if use_phone else (1.32, 2.25)
             img_rgb, uv_px, xyz_norm, is_right = _apply_hand_centered_crop_aug(
-                img_rgb, uv_px, xyz_norm, out_size=self.img_size, rng=rng,
+                src_rgb, src_uv, src_xyz, out_size=self.img_size, rng=rng,
                 expand_range=exp_rng, shift_frac=0.14, max_rot_deg=55.0, allow_hflip=True,
             )
         else:
             exp_rng = (1.65, 1.98) if use_phone else (1.58, 1.92)
             img_rgb, uv_px, xyz_norm, is_right = _apply_hand_centered_crop_aug(
-                img_rgb, uv_px, xyz_norm, out_size=self.img_size, rng=rng,
+                src_rgb, src_uv, src_xyz, out_size=self.img_size, rng=rng,
                 expand_range=exp_rng, shift_frac=0.06, max_rot_deg=22.0, allow_hflip=True,
             )
 
@@ -395,10 +427,24 @@ class FreiHANDErgonomicsDataset(Dataset):
         in_y = (uv_px[:, 1] >= 0.0) & (uv_px[:, 1] <= float(self.img_size))
         in_frame = (in_x & in_y).astype(np.float32)
         visible_count = int(np.sum(in_frame))
-        hand_presence = 1.0 if visible_count >= 8 else 0.0
+
+        # Never silently flip a real positive hand with 1-7 visible joints into a negative label (hand_presence=0)!
+        if visible_count < 8:
+            img_rgb, uv_px, xyz_norm, is_right = _apply_hand_centered_crop_aug(
+                src_rgb, src_uv, src_xyz, out_size=self.img_size, rng=rng,
+                expand_range=(1.68, 1.85), shift_frac=0.0, max_rot_deg=0.0, allow_hflip=True,
+            )
+            in_x = (uv_px[:, 0] >= 0.0) & (uv_px[:, 0] <= float(self.img_size))
+            in_y = (uv_px[:, 1] >= 0.0) & (uv_px[:, 1] <= float(self.img_size))
+            in_frame = (in_x & in_y).astype(np.float32)
+            visible_count = int(np.sum(in_frame))
+
+        hand_presence = 1.0
+        presence_valid = 1.0 if visible_count >= 8 else 0.0
+        has_ergo = 1.0 if visible_count >= 8 else 0.0
 
         has_com_label = 0.0
-        if use_phone and hand_presence > 0.5:
+        if use_phone and has_ergo > 0.5:
             img_rgb, scores, mvc, strain, _, _ = apply_synthetic_phone_occlusion_v1(
                 img_rgb, uv_px, xyz_norm, scores, mvc, strain, is_right=(is_right > 0.5), rng=rng
             )
@@ -411,17 +457,18 @@ class FreiHANDErgonomicsDataset(Dataset):
             pil_img = Image.fromarray(img_rgb)
 
         uv_norm = np.clip(uv_px / float(self.img_size), 0.0, 1.0).astype(np.float32)
-        joint_vis = in_frame if hand_presence > 0.5 else np.zeros(21, dtype=np.float32)
+        joint_vis = in_frame if has_ergo > 0.5 else np.zeros(21, dtype=np.float32)
 
         return {
             "image": self.to_tensor(pil_img),
             "scores": torch.from_numpy(scores),
             "muscle_mvc": torch.from_numpy(mvc),
             "has_com_label": torch.tensor(has_com_label, dtype=torch.float32),
-            "has_3d_label": torch.tensor(hand_presence, dtype=torch.float32),
-            "has_ergo_label": torch.tensor(hand_presence, dtype=torch.float32),
-            "has_handedness": torch.tensor(hand_presence, dtype=torch.float32),
+            "has_3d_label": torch.tensor(has_ergo, dtype=torch.float32),
+            "has_ergo_label": torch.tensor(has_ergo, dtype=torch.float32),
+            "has_handedness": torch.tensor(has_ergo, dtype=torch.float32),
             "hand_presence": torch.tensor(hand_presence, dtype=torch.float32),
+            "presence_valid": torch.tensor(presence_valid, dtype=torch.float32),
             "is_right": torch.tensor(is_right, dtype=torch.float32),
             "joint_strain": torch.from_numpy(strain),
             "joints_3d": torch.from_numpy(xyz_norm),

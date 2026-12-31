@@ -59,11 +59,25 @@ jobs:
               solveDeviceComMechanics,
               assessDiscomfortRisk,
               sweepMassThresholds,
+              ThreeCompartmentFatigueModel,
             } from "./web_demo/myohand_solver.js";
             const mLow = solveDeviceComMechanics({ overhangRatio: 0.08, widthRatio: 0.95, isLandscape: false, massG: 140 });
             const mHigh = solveDeviceComMechanics({ overhangRatio: 0.32, widthRatio: 0.95, isLandscape: false, massG: 350 });
             if (!(mHigh.tippingTorqueNm > mLow.tippingTorqueNm && mHigh.devicePeakMvcPct > mLow.devicePeakMvcPct)) {
               throw new Error("Expected tipping torque and %MVC to increase with mass & overhang");
+            }
+            const mFlat = solveDeviceComMechanics({ overhangRatio: 0.18, widthRatio: 0.92, massG: 210, pitchDeg: 15 });
+            const mSeat = solveDeviceComMechanics({ overhangRatio: 0.18, widthRatio: 0.92, massG: 210, pitchDeg: 55 });
+            const mSup = solveDeviceComMechanics({ overhangRatio: 0.18, widthRatio: 0.92, massG: 210, pitchDeg: -65 });
+            if (!(mFlat.requiredGripForceN < mSeat.requiredGripForceN && mSeat.requiredGripForceN < mSup.requiredGripForceN)) {
+              throw new Error("Expected anti-drop clamping to increase from flat desk -> seated -> lying overhead");
+            }
+            const fat = new ThreeCompartmentFatigueModel();
+            const c60 = fat.step(25.0, 60.0).remainingCapacityPct;
+            const c120 = fat.step(25.0, 60.0).remainingCapacityPct;
+            const cRec = fat.step(0.0, 30.0).remainingCapacityPct;
+            if (!(c60 < 85 && c120 < c60 - 10 && cRec > 90)) {
+              throw new Error(`Unexpected 3CC-r trajectory: ${c60}/${c120}/${cRec}`);
             }
             const rLow = assessDiscomfortRisk({
               peakMvcPct: mLow.devicePeakMvcPct,

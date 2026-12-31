@@ -450,8 +450,8 @@ def _init_distill_worker(task_path_str: str) -> None:
         _MP_WORKER_MOD = None
 
 
-def _distill_image_worker(job: Tuple[Dict[str, Any], str, str, int]) -> List[Dict[str, Any]]:
-    rec, coco_dir_str, out_dir_str, base_idx = job
+def _distill_image_worker(job: Tuple[Dict[str, Any], str, str, int, bool]) -> List[Dict[str, Any]]:
+    rec, coco_dir_str, out_dir_str, base_idx, is_val = job
     BASE_SAVE_SIZE = 320
     BASE_EXPAND = 2.25
     min_vis = 6 if len(rec["devices"]) > 0 else 12
@@ -500,7 +500,8 @@ def _distill_image_worker(job: Tuple[Dict[str, Any], str, str, int]) -> List[Dic
                 v_bool = vis > 0.5
                 mean_2d_diff = float(np.mean(np.linalg.norm(t_uv[v_bool] - uv_crop[v_bool], axis=-1)))
                 if mean_2d_diff <= 0.068:
-                    if mean_2d_diff <= 0.048 and int(vis.sum()) < 21:
+                    # NEVER overwrite invisible human GT keypoints with teacher pseudo-labels on validation splits!
+                    if (not is_val) and mean_2d_diff <= 0.048 and int(vis.sum()) < 21:
                         in_b = (t_uv[:, 0] >= 0.0) & (t_uv[:, 0] <= 1.0) & (t_uv[:, 1] >= 0.0) & (t_uv[:, 1] <= 1.0)
                         fill = (~v_bool) & in_b
                         uv_crop[fill] = t_uv[fill]
@@ -542,6 +543,7 @@ def distill_wild_coco_crops_offline(
     out_crop_dir: Path,
     max_crops: int = 65000,
     use_3d_teacher: bool = True,
+    is_val: bool = False,
 ) -> Path:
     """Multi-core parallel extraction of 320x320 wild COCO-WholeBody crops + 3D/MyoHand %MVC distillation."""
     import multiprocessing as mp_proc
@@ -584,7 +586,7 @@ def distill_wild_coco_crops_offline(
     hand_pres_list: List[float] = []
 
     n_workers = min(8, max(2, (os.cpu_count() or 4) - 1))
-    jobs = [(rec, str(coco_img_dir), str(out_crop_dir), i) for i, rec in enumerate(ordered_imgs)]
+    jobs = [(rec, str(coco_img_dir), str(out_crop_dir), i, is_val) for i, rec in enumerate(ordered_imgs)]
     log_hb(f"Distilling up to {max_crops} real wild COCO-WholeBody crops across {n_workers} CPU workers...")
 
     crop_count = 0
@@ -775,13 +777,31 @@ class WildDistilledCropDataset(Dataset):
         M[1, 2] += (self.out_size * 0.5 - h * 0.5) + ty
         warped = cv2.warpAffine(rgb, M, (self.out_size, self.out_size), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
 
+        presence_valid = 1.0
+        has_valid_kpts = 1.0 if pres > 0.5 else 0.0
         if pres > 0.5:
             ones = np.ones((21, 1), dtype=np.float32)
             uv_w = (np.concatenate([uv_px, ones], axis=1) @ M.T).astype(np.float32)
             in_b = (uv_w[:, 0] >= 0.0) & (uv_w[:, 0] <= float(self.out_size)) & (uv_w[:, 1] >= 0.0) & (uv_w[:, 1] <= float(self.out_size))
-            vis = vis * in_b.astype(np.float32)
+            vis_aug = vis * in_b.astype(np.float32)
+
+            # Never silently flip a real positive hand crop to hand_presence=0.0 when jitter pushes joints outside!
+            if int((vis_aug > 0.4).sum()) < 5:
+                zoom_fb = (2.25 / INFERENCE_CROP_EXPAND) * (self.out_size / float(w))
+                M_fb = cv2.getRotationMatrix2D((w * 0.5, h * 0.5), 0.0, zoom_fb)
+                M_fb[0, 2] += self.out_size * 0.5 - w * 0.5
+                M_fb[1, 2] += self.out_size * 0.5 - h * 0.5
+                warped = cv2.warpAffine(rgb, M_fb, (self.out_size, self.out_size), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+                uv_w = (np.concatenate([uv_px, ones], axis=1) @ M_fb.T).astype(np.float32)
+                in_b = (uv_w[:, 0] >= 0.0) & (uv_w[:, 0] <= float(self.out_size)) & (uv_w[:, 1] >= 0.0) & (uv_w[:, 1] <= float(self.out_size))
+                vis_aug = vis * in_b.astype(np.float32)
+                rot = 0.0
+
+            vis = vis_aug
             if int((vis > 0.4).sum()) < 5:
-                pres = 0.0
+                # Still ambiguous -> mask out presence/pose loss rather than inverting ground truth to 0.0
+                presence_valid = 0.0
+                has_valid_kpts = 0.0
                 vis[:] = 0.0
             uv_norm = np.clip(uv_w / float(self.out_size), 0.0, 1.0).astype(np.float32)
             rad = math.radians(-rot)
@@ -798,7 +818,7 @@ class WildDistilledCropDataset(Dataset):
         else:
             pil_img = Image.fromarray(warped)
 
-        p_mask = 1.0 if pres > 0.5 else 0.0
+        p_mask = has_valid_kpts
         return {
             "image": self.to_tensor(pil_img),
             "scores": torch.from_numpy(self.scores[idx].copy()),
@@ -808,6 +828,7 @@ class WildDistilledCropDataset(Dataset):
             "has_ergo_label": torch.tensor(float(self.has_ergo[idx]) * p_mask, dtype=torch.float32),
             "has_handedness": torch.tensor(p_mask, dtype=torch.float32),
             "hand_presence": torch.tensor(pres, dtype=torch.float32),
+            "presence_valid": torch.tensor(presence_valid, dtype=torch.float32),
             "is_right": torch.tensor(is_r, dtype=torch.float32),
             "joint_strain": torch.from_numpy(self.strain[idx].copy()),
             "joints_3d": torch.from_numpy(xyz),
@@ -863,10 +884,8 @@ class YOHOMultiSourceDetectorDataset(Dataset):
             self.fh_mvc = cache["muscle_mvc"]
             self.fh_st = cache["joint_strain"]
             n_unique = len(self.fh_sc)
-            pids = [
-                pid for pid in range(n_unique)
-                if ((pid // 250) % 10 < 8 if is_train else (pid // 250) % 10 == 8)
-            ]
+            from src.dataset import split_freihand_pose_ids
+            pids = split_freihand_pose_ids(n_unique, "train" if is_train else "val")
             step = max(1, (len(pids) * (2 if is_train else 1)) // max(macro_freihand_samples, 1))
             fh_list = []
             for v in ((0, 1) if is_train else (0,)):
@@ -1028,6 +1047,25 @@ def det_collate_fn(batch: List[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]])
 # TRAINING LOOPS WITH FOREGROUND 20s HEARTBEATS
 # ==============================================================================
 
+def _compute_ap_from_matches(scores_list: List[float], tp_list: List[int], total_gt: int) -> float:
+    """Compute VOC/COCO-style all-point interpolated AP50 from confidence-sorted 1-to-1 TP/FP matches."""
+    if total_gt <= 0 or not scores_list:
+        return 0.0
+    order = np.argsort(-np.asarray(scores_list, dtype=np.float64))
+    tps = np.asarray(tp_list, dtype=np.float64)[order]
+    fps = 1.0 - tps
+    tp_cum = np.cumsum(tps)
+    fp_cum = np.cumsum(fps)
+    rec = tp_cum / float(total_gt)
+    prec = tp_cum / np.maximum(tp_cum + fp_cum, 1e-12)
+    mrec = np.concatenate(([0.0], rec, [1.0]))
+    mpre = np.concatenate(([0.0], prec, [0.0]))
+    for i in range(mpre.size - 1, 0, -1):
+        mpre[i - 1] = max(mpre[i - 1], mpre[i])
+    idx = np.where(mrec[1:] != mrec[:-1])[0]
+    return float(np.sum((mrec[idx + 1] - mrec[idx]) * mpre[idx + 1]))
+
+
 @torch.no_grad()
 def evaluate_detector(
     model: YOHODetectorNet,
@@ -1035,60 +1073,125 @@ def evaluate_detector(
     criterion: YOHODetectorLoss,
     device: torch.device,
     amp_dtype: torch.dtype,
+    hand_thresh: float = 0.34,
+    device_thresh: float = 0.30,
+    nms_iou: float = 0.45,
+    match_iou: float = 0.50,
+    max_hands: int = 2,
+    max_devices: int = 3,
 ) -> Dict[str, float]:
+    """Deployment-faithful detector evaluation: exact NMS + max-K cap + 1-to-1 IoU>=0.50 + AP50/Precision."""
+    from src.detector import decode_detector_outputs
+
     model.eval()
     grid_norm = (model.grid_centers_px / float(model.img_size)).to(device)
-    total_loss = 0.0
-    n_batches = 0
+    det_sz = float(model.img_size)
+    unit_meta = {
+        "orig_w": det_sz,
+        "orig_h": det_sz,
+        "scale": 1.0,
+        "pad_x": 0.0,
+        "pad_y": 0.0,
+        "det_size": det_sz,
+    }
+
+    total_loss_w = 0.0
+    total_samples = 0
     neg_imgs = 0
     neg_clean = 0
-    gt_hands = 0
-    recalled_hands = 0
-    gt_devs = 0
-    recalled_devs = 0
+
+    gt_counts = {0: 0, 1: 0}
+    tp_counts = {0: 0, 1: 0}
+    fp_counts = {0: 0, 1: 0}
+    ap_scores: Dict[int, List[float]] = {0: [], 1: []}
+    ap_tps: Dict[int, List[int]] = {0: [], 1: []}
 
     for imgs, gt_b_list, gt_l_list in val_loader:
+        bsz = int(imgs.shape[0])
         imgs = imgs.to(device, non_blocking=True)
         gt_b_dev = [b.to(device) for b in gt_b_list]
         gt_l_dev = [l.to(device) for l in gt_l_list]
         with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=(device.type == "cuda")):
             cls_logits, pred_boxes = model.forward_raw(imgs)
             losses = criterion(cls_logits, pred_boxes, gt_b_dev, gt_l_dev, grid_norm)
-        total_loss += float(losses["total"].item())
-        n_batches += 1
+            raw_dets = model(imgs)
+        total_loss_w += float(losses["total"].item()) * bsz
+        total_samples += bsz
 
-        probs = torch.sigmoid(cls_logits.float())
-        p_boxes = pred_boxes.float()
-        for b in range(imgs.shape[0]):
-            gb = gt_b_dev[b]
-            gl = gt_l_dev[b]
-            if gb.numel() == 0:
+        dets_np = raw_dets.float().cpu().numpy()
+        for b in range(bsz):
+            gb = gt_b_list[b].float().numpy() * det_sz
+            gl = gt_l_list[b].long().numpy()
+            pred_hands, pred_devs = decode_detector_outputs(
+                dets_np[b],
+                unit_meta,
+                hand_thresh=hand_thresh,
+                device_thresh=device_thresh,
+                nms_iou=nms_iou,
+                max_hands=max_hands,
+                max_devices=max_devices,
+            )
+            if gb.shape[0] == 0:
                 neg_imgs += 1
-                if float(probs[b].max().item()) < 0.34:
+                if len(pred_hands) == 0 and len(pred_devs) == 0:
                     neg_clean += 1
-                continue
-            for cls_id, thresh in ((0, 0.32), (1, 0.28)):
-                c_gt = gb[gl == cls_id]
-                if c_gt.numel() == 0:
-                    continue
-                if cls_id == 0:
-                    gt_hands += c_gt.shape[0]
-                else:
-                    gt_devs += c_gt.shape[0]
-                keep = probs[b, :, cls_id] >= thresh
-                if keep.any():
-                    ious = box_iou_pairwise(c_gt, p_boxes[b, keep])
-                    hits = int((ious.max(dim=1).values >= 0.45).sum().item())
-                    if cls_id == 0:
-                        recalled_hands += hits
-                    else:
-                        recalled_devs += hits
 
+            for cls_id, preds in ((0, pred_hands), (1, pred_devs)):
+                c_gt = gb[gl == cls_id] if gb.shape[0] > 0 else np.zeros((0, 4), dtype=np.float32)
+                gt_counts[cls_id] += int(c_gt.shape[0])
+                matched = np.zeros(c_gt.shape[0], dtype=bool)
+
+                # Strict confidence-sorted 1-to-1 greedy matching (positive-image FPs penalized!)
+                preds_sorted = sorted(preds, key=lambda d: -d["score"])
+                for p in preds_sorted:
+                    pb = np.asarray(p["bbox"], dtype=np.float32)
+                    sc = float(p["score"])
+                    best_iou = 0.0
+                    best_j = -1
+                    for j in range(c_gt.shape[0]):
+                        if matched[j]:
+                            continue
+                        ix1 = max(float(pb[0]), float(c_gt[j, 0]))
+                        iy1 = max(float(pb[1]), float(c_gt[j, 1]))
+                        ix2 = min(float(pb[2]), float(c_gt[j, 2]))
+                        iy2 = min(float(pb[3]), float(c_gt[j, 3]))
+                        inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+                        a1 = max(0.0, float(pb[2] - pb[0])) * max(0.0, float(pb[3] - pb[1]))
+                        a2 = max(0.0, float(c_gt[j, 2] - c_gt[j, 0])) * max(0.0, float(c_gt[j, 3] - c_gt[j, 1]))
+                        iou = inter / (a1 + a2 - inter + 1e-7)
+                        if iou > best_iou:
+                            best_iou = iou
+                            best_j = j
+                    if best_j >= 0 and best_iou >= match_iou:
+                        matched[best_j] = True
+                        tp_counts[cls_id] += 1
+                        ap_scores[cls_id].append(sc)
+                        ap_tps[cls_id].append(1)
+                    else:
+                        fp_counts[cls_id] += 1
+                        ap_scores[cls_id].append(sc)
+                        ap_tps[cls_id].append(0)
+
+    def _cls_stats(cid: int) -> Tuple[float, float, float, float]:
+        rec = tp_counts[cid] / max(gt_counts[cid], 1)
+        prec = tp_counts[cid] / max(tp_counts[cid] + fp_counts[cid], 1)
+        f1 = (2.0 * prec * rec / (prec + rec)) if (prec + rec) > 1e-9 else 0.0
+        ap50 = _compute_ap_from_matches(ap_scores[cid], ap_tps[cid], gt_counts[cid])
+        return prec, rec, f1, ap50
+
+    h_prec, h_rec, h_f1, h_ap50 = _cls_stats(0)
+    d_prec, d_rec, d_f1, d_ap50 = _cls_stats(1)
     return {
-        "val_loss": total_loss / max(n_batches, 1),
-        "hand_recall": recalled_hands / max(gt_hands, 1),
-        "device_recall": recalled_devs / max(gt_devs, 1),
-        "neg_refusal_rate": neg_clean / max(neg_imgs, 1),
+        "val_loss": total_loss_w / max(total_samples, 1),
+        "hand_precision": round(h_prec, 4),
+        "hand_recall": round(h_rec, 4),
+        "hand_f1": round(h_f1, 4),
+        "hand_ap50": round(h_ap50, 4),
+        "device_precision": round(d_prec, 4),
+        "device_recall": round(d_rec, 4),
+        "device_f1": round(d_f1, 4),
+        "device_ap50": round(d_ap50, 4),
+        "neg_refusal_rate": round(neg_clean / max(neg_imgs, 1), 4),
     }
 
 
@@ -1214,13 +1317,13 @@ def train_stage1_detector(
                 t_hb = now
 
         val_m = evaluate_detector(model, val_loader, criterion, device, amp_dtype)
-        # Balanced selection score weighting hand recall + device recall + strict open-world negative refusal
-        sel_score = 0.48 * val_m["hand_recall"] + 0.24 * val_m["device_recall"] + 0.28 * val_m["neg_refusal_rate"]
+        # Balanced selection score penalizing positive-image FPs via F1/AP50 + strict open-world refusal
+        sel_score = 0.44 * val_m["hand_f1"] + 0.26 * val_m["device_f1"] + 0.30 * val_m["neg_refusal_rate"]
         elapsed = time.time() - t0
         log_hb(
             f"[Det Ep {epoch:02d}/{epochs} DONE] train_loss={run_loss/max(n_b,1):.4f} | "
-            f"val_loss={val_m['val_loss']:.4f} | hand_rec={val_m['hand_recall']:.3f} | "
-            f"dev_rec={val_m['device_recall']:.3f} | neg_refusal={val_m['neg_refusal_rate']:.3f} ({elapsed:.1f}s)"
+            f"val_loss={val_m['val_loss']:.4f} | hand_F1={val_m['hand_f1']:.3f} (AP50={val_m['hand_ap50']:.3f}) | "
+            f"dev_F1={val_m['device_f1']:.3f} (AP50={val_m['device_ap50']:.3f}) | neg_refusal={val_m['neg_refusal_rate']:.3f} ({elapsed:.1f}s)"
         )
 
         payload = {
@@ -1256,29 +1359,35 @@ def evaluate_biomech(
     amp_dtype: torch.dtype,
 ) -> Dict[str, float]:
     model.eval()
-    total_loss = 0.0
-    n_b = 0
+    total_loss_w = 0.0
+    total_samples = 0
     all_p_sc, all_t_sc, all_ergo_m = [], [], []
     all_p_mvc, all_t_mvc = [], []
-    all_pres_p, all_pres_t = [], []
+    all_pres_p, all_pres_t, all_pres_v = [], [], []
     j2d_err_sum = 0.0
     j2d_vis_sum = 0.0
+    pos_total = 0
+    ergo_total = 0
 
     for batch in val_loader:
         batch = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
+        bsz = int(batch["image"].shape[0])
         with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=(device.type == "cuda")):
             out = model(batch["image"])
             losses = criterion(out, batch)
-        total_loss += float(losses["total"].item())
-        n_b += 1
+        total_loss_w += float(losses["total"].item()) * bsz
+        total_samples += bsz
 
-        vis = batch["joint_vis"] * (batch["hand_presence"] > 0.5).float().unsqueeze(1)
+        pos_mask = batch["hand_presence"] > 0.5
+        pos_total += int(pos_mask.sum().item())
+        vis = batch["joint_vis"] * pos_mask.float().unsqueeze(1)
         if float(vis.sum().item()) > 0:
             err = torch.abs(out["joints_2d"].float() - batch["joints_2d"].float()).mean(dim=-1)
             j2d_err_sum += float((err * vis).sum().item())
             j2d_vis_sum += float(vis.sum().item())
 
-        ergo_m = (batch["has_ergo_label"] * (batch["hand_presence"] > 0.5).float()) > 0.5
+        ergo_m = (batch["has_ergo_label"] * pos_mask.float()) > 0.5
+        ergo_total += int(ergo_m.sum().item())
         if ergo_m.any():
             all_p_sc.append(out["scores"][ergo_m].float().cpu().numpy())
             all_t_sc.append(batch["scores"][ergo_m].float().cpu().numpy())
@@ -1286,17 +1395,21 @@ def evaluate_biomech(
             all_t_mvc.append(batch["muscle_mvc"][ergo_m].float().cpu().numpy())
             all_ergo_m.append(batch["has_com_label"][ergo_m].float().cpu().numpy())
 
+        pres_v = batch.get("presence_valid", torch.ones(bsz, device=device)).float()
         all_pres_p.append(out["hand_meta"][:, 0].float().cpu().numpy())
         all_pres_t.append(batch["hand_presence"].float().cpu().numpy())
+        all_pres_v.append(pres_v.cpu().numpy())
 
     pres_p = np.concatenate(all_pres_p, axis=0)
     pres_t = np.concatenate(all_pres_t, axis=0)
-    pres_acc = float(np.mean((pres_p >= 0.5) == (pres_t >= 0.5)))
+    pres_v = np.concatenate(all_pres_v, axis=0) > 0.5
+    pres_acc = float(np.mean((pres_p[pres_v] >= 0.5) == (pres_t[pres_v] >= 0.5))) if np.any(pres_v) else 0.0
 
     metrics: Dict[str, float] = {
-        "val_loss": total_loss / max(n_b, 1),
+        "val_loss": total_loss_w / max(total_samples, 1),
         "joints_2d_mae": j2d_err_sum / max(j2d_vis_sum, 1.0),
         "presence_acc": pres_acc,
+        "ergo_eval_coverage": round(ergo_total / max(pos_total, 1), 4),
     }
     if all_p_sc:
         p_sc = np.concatenate(all_p_sc, axis=0)
@@ -1538,8 +1651,8 @@ def main() -> None:
 
     wild_tr_dir = data_root / "wild_crops_train"
     wild_va_dir = data_root / "wild_crops_val"
-    distill_wild_coco_crops_offline(tr_index, paths["coco"] / "train2017", wild_tr_dir, max_crops=args.max_wild_crops)
-    distill_wild_coco_crops_offline(va_index, paths["coco"] / "val2017", wild_va_dir, max_crops=3200)
+    distill_wild_coco_crops_offline(tr_index, paths["coco"] / "train2017", wild_tr_dir, max_crops=args.max_wild_crops, is_val=False)
+    distill_wild_coco_crops_offline(va_index, paths["coco"] / "val2017", wild_va_dir, max_crops=3200, is_val=True)
 
     # Pre-cache FreiHAND 32,560 MyoHand 39-muscle labels once
     build_or_load_ergonomics_cache(paths["freihand"])

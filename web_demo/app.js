@@ -1,23 +1,25 @@
 /**
- * YOHO v1.0 (You Only Hold Once) — 100% MediaPipe-Free Pure-ONNX Client-Side Musculoskeletal Engine
- *   Stage 1: yoho_det.onnx (4.5M MobileNetV3-Large BiFPN, 384x384) -> open-world 0/1/2-hand + device boxes
- *   Stage 2: yoho_biomech.onnx (10.7M ConvNeXt-Pico 64x64 FPN + 512-bin SimCC, 256x256) -> sub-pixel 2D, 3D, %MVC, 0-10 scores & presence
- *   Stage 3: myohand_solver.js (23-DoF x 39-Muscle MyoHand Nesterov QP) -> live N*m torque, N grip force & %MVC recruitment at 60 FPS!
+ * YOHO v2.0 (You Only Hold Once) — Pure-ONNX Client-Side Musculoskeletal Engine
+ *   Stage 1: yoho_det.onnx (4.58M MobileNetV3-Large Class-Decoupled BiFPN, 384x384, 10-col) -> open-world 0/1/2-hand + device boxes
+ *   Stage 2: yoho_biomech.onnx (10.83M ConvNeXt-Pico 64x64 FPN + 512-bin SimCC + v2.0 heads, 256x256) -> sub-pixel 2D, refined 3D, %MVC, 5-finger contact, 3D gravity pitch & presence
+ *   Stage 3: myohand_solver.js (Exact-BPP 23-DoF x 39-Muscle MyoHand QP + 3CC-r fatigue) -> live N*m torque, N grip force & %MVC recruitment at 60 FPS!
  *
- * Zero MediaPipe, zero TFLite, zero server uploads. Mirrors Python src/app.py 1-to-1.
+ * 100% local in-browser inference with zero server uploads. Mirrors Python src/app.py 1-to-1.
  */
 
 import {
   DEFAULT_DEVICE_MASS_G,
+  DEFAULT_PITCH_DEG,
   MUSCLE_GROUP_META,
+  ThreeCompartmentFatigueModel,
   assessDiscomfortRisk,
   formatEndurance,
   solveDeviceComMechanics,
   solveVisualFallbackMechanics,
   sweepMassThresholds,
-} from "./myohand_solver.js?v=1.1.0";
+} from "./myohand_solver.js?v=2.0.0";
 
-const CACHE_NAME = "yoho-pure-onnx-v1.0";
+const CACHE_NAME = "yoho-pure-onnx-v2.0";
 const IS_LOCAL = location.hostname === "127.0.0.1" || location.hostname === "localhost";
 const HF_BASE = "https://huggingface.co/feedseawave/YOHO/resolve/main";
 
@@ -109,6 +111,17 @@ const massBudgetSummary = document.getElementById("massBudgetSummary");
 const massPresets = document.getElementById("massPresets");
 const comSlider = document.getElementById("comSlider");
 const comVal = document.getElementById("comVal");
+const pitchSlider = document.getElementById("pitchSlider");
+const pitchVal = document.getElementById("pitchVal");
+const pitchPresets = document.getElementById("pitchPresets");
+const fatigueBlock = document.getElementById("fatigueBlock");
+const fatigueModeTag = document.getElementById("fatigueModeTag");
+const fatigueCapacityVal = document.getElementById("fatigueCapacityVal");
+const fatigueStatusVal = document.getElementById("fatigueStatusVal");
+const fatigueTimerVal = document.getElementById("fatigueTimerVal");
+const fatigueCanvas = document.getElementById("fatigueCanvas");
+const fatigueSpeedWrap = document.getElementById("fatigueSpeedWrap");
+const fatigueResetBtn = document.getElementById("fatigueResetBtn");
 const refusalPanel = document.getElementById("refusalPanel");
 const refusalReason = document.getElementById("refusalReason");
 const scorePanel = document.getElementById("scorePanel");
@@ -128,14 +141,19 @@ const enduranceValEl = document.getElementById("enduranceVal");
 const mvcList = document.getElementById("mvcList");
 const dualTableWrap = document.getElementById("dualTableWrap");
 const dualTableBody = document.getElementById("dualTableBody");
+const contactBlock = document.getElementById("contactBlock");
+const contactPitchBadge = document.getElementById("contactPitchBadge");
+const contactChips = document.getElementById("contactChips");
 const strainChips = document.getElementById("strainChips");
 const adviceList = document.getElementById("adviceList");
+
+const FINGER_CONTACT_NAMES = ["Thumb", "Index", "Middle", "Ring", "Pinky"];
 
 let detSession = null;
 let biomechSession = null;
 let cachedDetBytes = null;
 let cachedBioBytes = null;
-let totalModelMb = 58.7;
+let totalModelMb = 59.0;
 let webgpuSupported = false;
 let activeBackend = "wasm"; // "webgpu" | "wasm"
 let isSwitchingBackend = false;
@@ -151,13 +169,196 @@ let isMirrored = false;
 let isEvaluating = false;
 let isReady = false;
 
-// Live Webcam real-time inference state
+// Live Webcam real-time inference & 3CC-r dynamic fatigue state
 let webcamStream = null;
 let isLiveWebcam = false;
 let liveRafId = null;
 let liveFrameCanvas = null;
 let emaFps = 0;
 let lastReportDomTs = 0;
+const liveFatigueModel = new ThreeCompartmentFatigueModel();
+let liveFatigueLastTs = 0;
+let liveFatigueSpeed = 1;
+let liveFatigueHistory = []; // Array of { t, rc, mvc }
+
+function formatPitchLabel(deg) {
+  const d = Math.round(Number(deg));
+  if (d <= -45) return `${d}° (Lying overhead)`;
+  if (d < 0) return `${d}° (Overhead tilt)`;
+  if (d <= 25) return `+${d}° (Desk flat)`;
+  if (d <= 70) return `+${d}° (Seated)`;
+  return `+${d}° (Upright)`;
+}
+
+function formatClock(sec) {
+  const s = Math.max(0, Math.floor(sec));
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return `${String(m).padStart(2, "0")}:${String(r).padStart(2, "0")}`;
+}
+
+function drawFatigueSparkline(points, maxSec, modeLabel) {
+  if (!fatigueCanvas) return;
+  const ctx = fatigueCanvas.getContext("2d");
+  const w = fatigueCanvas.width;
+  const h = fatigueCanvas.height;
+  ctx.clearRect(0, 0, w, h);
+
+  // Clean light editorial background + horizontal reference grid (100%, 75%, 50%, 25%)
+  ctx.fillStyle = "#fafaf8";
+  ctx.fillRect(0, 0, w, h);
+
+  const padL = 30;
+  const padR = 8;
+  const padT = 8;
+  const padB = 16;
+  const plotW = w - padL - padR;
+  const plotH = h - padT - padB;
+
+  ctx.strokeStyle = "#e4e4de";
+  ctx.lineWidth = 1;
+  ctx.font = "500 9.5px ui-monospace, SFMono-Regular, Menlo, monospace";
+  ctx.fillStyle = "#76766f";
+  for (const pct of [100, 75, 50, 25]) {
+    const y = padT + plotH * (1 - pct / 100);
+    ctx.beginPath();
+    ctx.moveTo(padL, y);
+    ctx.lineTo(w - padR, y);
+    ctx.stroke();
+    ctx.fillText(`${pct}%`, 2, y + 3);
+  }
+
+  // 15% Rohmert sustained reference line
+  const y15 = padT + plotH * (1 - 0.15);
+  ctx.save();
+  ctx.strokeStyle = "rgba(180, 83, 9, 0.35)";
+  ctx.setLineDash([3, 3]);
+  ctx.beginPath();
+  ctx.moveTo(padL, y15);
+  ctx.lineTo(w - padR, y15);
+  ctx.stroke();
+  ctx.restore();
+
+  if (!points || points.length < 2) {
+    ctx.fillStyle = "#76766f";
+    ctx.fillText(modeLabel, padL + 8, padT + plotH * 0.5);
+    return;
+  }
+
+  const tMin = points[0].t;
+  const tSpan = Math.max(maxSec, points[points.length - 1].t - tMin, 1.0);
+  const toX = (t) => padL + clamp((t - tMin) / tSpan, 0, 1) * plotW;
+  const toY = (v) => padT + (1 - clamp(v, 0, 100) / 100) * plotH;
+
+  // Target %MVC load dashed trace
+  ctx.save();
+  ctx.strokeStyle = "rgba(2, 132, 199, 0.65)";
+  ctx.lineWidth = 1.4;
+  ctx.setLineDash([4, 3]);
+  ctx.beginPath();
+  points.forEach((pt, idx) => {
+    const x = toX(pt.t);
+    const y = toY(pt.mvc);
+    if (idx === 0) ctx.moveTo(x, y);
+    else ctx.lineTo(x, y);
+  });
+  ctx.stroke();
+  ctx.restore();
+
+  // Remaining Capacity (% RC) filled area + solid curve
+  const lastRc = points[points.length - 1].rc;
+  const rcStroke = lastRc >= 85 ? "#15803d" : (lastRc >= 60 ? "#b45309" : "#b91c1c");
+  const rcFill = lastRc >= 85 ? "rgba(21, 128, 61, 0.10)" : (lastRc >= 60 ? "rgba(180, 83, 9, 0.11)" : "rgba(185, 28, 28, 0.12)");
+
+  ctx.beginPath();
+  points.forEach((pt, idx) => {
+    const x = toX(pt.t);
+    const y = toY(pt.rc);
+    if (idx === 0) ctx.moveTo(x, y);
+    else ctx.lineTo(x, y);
+  });
+  ctx.lineTo(toX(points[points.length - 1].t), padT + plotH);
+  ctx.lineTo(toX(points[0].t), padT + plotH);
+  ctx.closePath();
+  ctx.fillStyle = rcFill;
+  ctx.fill();
+
+  ctx.beginPath();
+  points.forEach((pt, idx) => {
+    const x = toX(pt.t);
+    const y = toY(pt.rc);
+    if (idx === 0) ctx.moveTo(x, y);
+    else ctx.lineTo(x, y);
+  });
+  ctx.strokeStyle = rcStroke;
+  ctx.lineWidth = 2.0;
+  ctx.stroke();
+
+  // Legend & x-axis end label
+  ctx.fillStyle = "#76766f";
+  ctx.fillText("— Capacity %   --- Load %MVC", padL, h - 3);
+  const endLbl = modeLabel;
+  const tw = ctx.measureText(endLbl).width;
+  ctx.fillText(endLbl, w - padR - tw, h - 3);
+}
+
+function renderStaticFatigueProjection(peakMvcPct) {
+  const sim = new ThreeCompartmentFatigueModel();
+  const totalSec = 300; // 5-minute projection
+  const stepSec = 5;
+  const pts = [{ t: 0, rc: 100.0, mvc: peakMvcPct }];
+  let exhaustSec = null;
+  for (let t = stepSec; t <= totalSec; t += stepSec) {
+    const st = sim.step(peakMvcPct, stepSec);
+    pts.push({ t, rc: st.remainingCapacityPct, mvc: peakMvcPct });
+    if (exhaustSec === null && st.exhausted) exhaustSec = t;
+  }
+  const endRc = pts[pts.length - 1].rc;
+  fatigueModeTag.textContent = "5-MIN PROJECTION";
+  fatigueModeTag.className = "fatigue-mode-tag";
+  fatigueSpeedWrap.classList.add("hidden");
+  fatigueCapacityVal.textContent = `${endRc.toFixed(1)}% @ 5m`;
+  fatigueTimerVal.textContent = "0–5 min";
+  if (exhaustSec !== null) {
+    fatigueStatusVal.textContent = `Exhaustion ~${formatEndurance(exhaustSec / 60.0)}`;
+  } else if (peakMvcPct <= 13.5) {
+    fatigueStatusVal.textContent = "Aerobic steady-state";
+  } else {
+    fatigueStatusVal.textContent = `−${(100 - endRc).toFixed(1)}% in 5 min`;
+  }
+  drawFatigueSparkline(pts, totalSec, "5 min");
+}
+
+function renderLiveFatigueState(currentMvcPct, handDetected) {
+  const now = performance.now();
+  if (liveFatigueLastTs === 0) liveFatigueLastTs = now;
+  const dtReal = clamp((now - liveFatigueLastTs) / 1000.0, 0.0, 0.5);
+  liveFatigueLastTs = now;
+
+  const effMvc = handDetected ? currentMvcPct : 0.0;
+  const st = liveFatigueModel.step(effMvc, dtReal * liveFatigueSpeed);
+  liveFatigueHistory.push({ t: st.elapsedSec, rc: st.remainingCapacityPct, mvc: effMvc });
+  // Keep rolling last 120 simulated seconds (at most 600 samples)
+  while (liveFatigueHistory.length > 600 || (liveFatigueHistory.length > 2 && st.elapsedSec - liveFatigueHistory[0].t > 120)) {
+    liveFatigueHistory.shift();
+  }
+
+  fatigueModeTag.textContent = liveFatigueSpeed > 1 ? `LIVE 3CC-r (${liveFatigueSpeed}×)` : "LIVE 3CC-r";
+  fatigueModeTag.className = "fatigue-mode-tag live";
+  fatigueSpeedWrap.classList.remove("hidden");
+  fatigueCapacityVal.textContent = `${st.remainingCapacityPct.toFixed(1)}%`;
+  fatigueTimerVal.textContent = formatClock(st.elapsedSec);
+  if (st.exhausted) {
+    fatigueStatusVal.textContent = "Exhausted (< load)";
+  } else if (!handDetected || effMvc <= 1.5) {
+    fatigueStatusVal.textContent = st.fatiguedPct > 0.5 ? "Recovering (30× rest)" : "Rested (100%)";
+  } else if (effMvc <= 13.5) {
+    fatigueStatusVal.textContent = "Sustaining OK";
+  } else {
+    fatigueStatusVal.textContent = "Fatiguing";
+  }
+  drawFatigueSparkline(liveFatigueHistory, Math.max(30, Math.min(120, st.elapsedSec)), formatClock(st.elapsedSec));
+}
 
 function clamp(v, lo, hi) {
   return Math.max(lo, Math.min(hi, v));
@@ -427,6 +628,14 @@ async function initAllModels() {
   ort.env.wasm.numThreads = 1; // Safe without COOP/COEP headers on static HF Spaces
   updateHud({ state: "loading" });
 
+  // Purge stale v1.0 browser caches so returning visitors automatically receive v2.0 ONNX weights
+  if ("caches" in window) {
+    try {
+      const keys = await caches.keys();
+      await Promise.all(keys.filter((k) => k.startsWith("yoho-pure-onnx-") && k !== CACHE_NAME).map((k) => caches.delete(k)));
+    } catch { /* ignore */ }
+  }
+
   webgpuSupported = await probeWebGpuAdapter();
   cachedDetBytes = await fetchAssetWithCache(ASSET_URLS.det, "YOHO Detector ONNX (1/2)", 2, 28);
   cachedBioBytes = await fetchAssetWithCache(ASSET_URLS.biomech, "YOHO SimCC+MyoHand ONNX (2/2)", 30, 60);
@@ -557,40 +766,50 @@ async function runDetectorPass(srcCanvas) {
 
   const tensor = canvasToImageNetTensor(lb, DET_IMG_SIZE);
   const outs = await detSession.run({ [detSession.inputNames[0]]: tensor });
-  const data = outs[detSession.outputNames[0]].data; // (1, 3024, 6)
-  const N = data.length / 6;
+  const outTensor = outs[detSession.outputNames[0]];
+  const data = outTensor.data;
+  const cols = outTensor.dims && outTensor.dims.length >= 3 ? outTensor.dims[2] : 6;
+  const N = data.length / cols;
+  const isDecoupled = cols >= 10;
 
   const candHands = [];
   const candDevs = [];
   for (let i = 0; i < N; i++) {
-    const off = i * 6;
-    const hs = data[off + 4];
-    const ds = data[off + 5];
+    const off = i * cols;
+    const hs = isDecoupled ? data[off + 4] : data[off + 4];
+    const ds = isDecoupled ? data[off + 9] : data[off + 5];
     if (hs < DET_HAND_THRESH && ds < DET_DEV_THRESH) continue;
 
-    const x1 = clamp((data[off] * DET_IMG_SIZE - padX) / scale, 0, w);
-    const y1 = clamp((data[off + 1] * DET_IMG_SIZE - padY) / scale, 0, h);
-    const x2 = clamp((data[off + 2] * DET_IMG_SIZE - padX) / scale, 0, w);
-    const y2 = clamp((data[off + 3] * DET_IMG_SIZE - padY) / scale, 0, h);
-    if (x2 - x1 < 8 || y2 - y1 < 8) continue;
-
     if (hs >= DET_HAND_THRESH) {
-      candHands.push({
-        category: "hand",
-        score: hs,
-        bbox: [x1, y1, x2, y2],
-        center: [0.5 * (x1 + x2), 0.5 * (y1 + y2)],
-        size: [x2 - x1, y2 - y1],
-      });
+      const x1 = clamp((data[off] * DET_IMG_SIZE - padX) / scale, 0, w);
+      const y1 = clamp((data[off + 1] * DET_IMG_SIZE - padY) / scale, 0, h);
+      const x2 = clamp((data[off + 2] * DET_IMG_SIZE - padX) / scale, 0, w);
+      const y2 = clamp((data[off + 3] * DET_IMG_SIZE - padY) / scale, 0, h);
+      if (x2 - x1 >= 8 && y2 - y1 >= 8) {
+        candHands.push({
+          category: "hand",
+          score: hs,
+          bbox: [x1, y1, x2, y2],
+          center: [0.5 * (x1 + x2), 0.5 * (y1 + y2)],
+          size: [x2 - x1, y2 - y1],
+        });
+      }
     }
     if (ds >= DET_DEV_THRESH) {
-      candDevs.push({
-        category: "device",
-        score: ds,
-        bbox: [x1, y1, x2, y2],
-        center: [0.5 * (x1 + x2), 0.5 * (y1 + y2)],
-        size: [x2 - x1, y2 - y1],
-      });
+      const dOff = isDecoupled ? off + 5 : off;
+      const x1 = clamp((data[dOff] * DET_IMG_SIZE - padX) / scale, 0, w);
+      const y1 = clamp((data[dOff + 1] * DET_IMG_SIZE - padY) / scale, 0, h);
+      const x2 = clamp((data[dOff + 2] * DET_IMG_SIZE - padX) / scale, 0, w);
+      const y2 = clamp((data[dOff + 3] * DET_IMG_SIZE - padY) / scale, 0, h);
+      if (x2 - x1 >= 8 && y2 - y1 >= 8) {
+        candDevs.push({
+          category: "device",
+          score: ds,
+          bbox: [x1, y1, x2, y2],
+          center: [0.5 * (x1 + x2), 0.5 * (y1 + y2)],
+          size: [x2 - x1, y2 - y1],
+        });
+      }
     }
   }
   return {
@@ -676,11 +895,23 @@ async function runBiomechCrop(srcCanvas, handBbox, detScore) {
   const names = biomechSession.outputNames;
 
   // Outputs: [scores (6), muscle_mvc (6), joint_strain (21), joints_2d (21,2), joints_3d (21,3), hand_meta (2)]
+  // Optional v2.0 outputs: [finger_contact (5), gravity_pitch (2)]
   const scoresVis = Array.from(outs[names[0]].data);
   const mvcVis = Array.from(outs[names[1]].data);
   const strainVis = Array.from(outs[names[2]].data);
   const j2dRaw = outs[names[3]].data;
   const metaRaw = outs[names[5]].data;
+
+  let fingerContact = null;
+  let predictedPitchDeg = null;
+  const hasV2 = names.length >= 8 && (names.includes("finger_contact") || names.includes("gravity_pitch"));
+  if (hasV2) {
+    const fcName = names.includes("finger_contact") ? "finger_contact" : names[6];
+    const gpName = names.includes("gravity_pitch") ? "gravity_pitch" : names[7];
+    fingerContact = Array.from(outs[fcName].data).slice(0, 5).map((v) => clamp(Number(v) || 0, 0, 1));
+    const gpRaw = outs[gpName].data;
+    predictedPitchDeg = clamp((Math.atan2(Number(gpRaw[0]), Number(gpRaw[1])) * 180.0) / Math.PI, -75.0, 90.0);
+  }
 
   const uvOrig = [];
   for (let i = 0; i < 21; i++) {
@@ -697,6 +928,8 @@ async function runBiomechCrop(srcCanvas, handBbox, detScore) {
     mvcVis,
     strainVis,
     uvOrig,
+    fingerContact,
+    predictedPitchDeg,
     handPresence: Number(metaRaw[0]),
     isRightProb: Number(metaRaw[1]),
     anatomical_hand: Number(metaRaw[1]) >= 0.5 ? "right" : "left",
@@ -761,7 +994,7 @@ function matchDeviceGeometry(uvOrig, devices) {
   return { device: bestDev, pcx, pcy, dw, dh, gx, gy, isLandscape, overhangRatio, widthRatio, aspectRatio };
 }
 
-function evaluateStateAtMass(srcCanvas, rawHands, devices, massG, comShiftRatio) {
+function evaluateStateAtMass(srcCanvas, rawHands, devices, massG, comShiftRatio, pitchDeg = DEFAULT_PITCH_DEG) {
   const w = srcCanvas.width;
   const h = srcCanvas.height;
 
@@ -785,6 +1018,8 @@ function evaluateStateAtMass(srcCanvas, rawHands, devices, massG, comShiftRatio)
         comShiftRatio,
         aspectRatio: geom.aspectRatio,
         bilateralSupport: bilat,
+        pitchDeg,
+        fingerContact: rh.fingerContact || null,
       });
       refMech = solveDeviceComMechanics({
         overhangRatio: geom.overhangRatio,
@@ -794,6 +1029,8 @@ function evaluateStateAtMass(srcCanvas, rawHands, devices, massG, comShiftRatio)
         comShiftRatio: 0.0,
         aspectRatio: geom.aspectRatio,
         bilateralSupport: bilat,
+        pitchDeg: DEFAULT_PITCH_DEG,
+        fingerContact: rh.fingerContact || null,
       });
       if (rawHands.length === 1) {
         const shiftX = geom.isLandscape ? comShiftRatio * geom.dw : 0;
@@ -806,8 +1043,17 @@ function evaluateStateAtMass(srcCanvas, rawHands, devices, massG, comShiftRatio)
         };
       }
     } else {
-      mech = solveVisualFallbackMechanics(rh.scoresVis[5], massG, bilat);
-      refMech = solveVisualFallbackMechanics(rh.scoresVis[5], DEFAULT_DEVICE_MASS_G, bilat);
+      // Bare hand / no detected handheld device: zero ghost external gravity load (matches Python src/app.py & training prior)
+      const zeroGroups = [0, 0, 0, 0, 0, 0];
+      mech = {
+        comBalance: 10.0,
+        tippingTorqueNm: 0.0,
+        leverArmMm: 0.0,
+        requiredGripForceN: 0.0,
+        deviceGroupMvc: zeroGroups,
+        devicePeakMvcPct: 0.0,
+      };
+      refMech = mech;
     }
 
     // Separate baseline postural recruitment from mass-dependent MyoHand 39-muscle recruitment
@@ -931,6 +1177,7 @@ function solveAndRenderFromState() {
   const massG = Number(massSlider.value || DEFAULT_DEVICE_MASS_G);
   const comShiftPct = Number(comSlider.value || 0);
   const comShiftRatio = comShiftPct / 100.0;
+  const pitchDeg = Number(pitchSlider.value ?? DEFAULT_PITCH_DEG);
 
   if (rawHands.length === 0) {
     const comOverlay = devices.length > 0 ? { device: devices[0], drawLever: false, occluded: false } : null;
@@ -939,6 +1186,9 @@ function solveAndRenderFromState() {
     massBudgetSummary.textContent = "Upload a valid hand grasp to compute mass budget";
     massVal.textContent = `${massG} g`;
     massVal.className = "phys-val mass-badge";
+    if (isLiveWebcam) {
+      renderLiveFatigueState(0.0, false);
+    }
     const reason = devices.length > 0
       ? "Standalone handheld device detected without a visible supporting human hand."
       : "No hand or handheld device detected. Please upload a photo showing one or both hands holding a device.";
@@ -946,23 +1196,31 @@ function solveAndRenderFromState() {
     return;
   }
 
-  // Cache 60-point mass sweep per CoM shift so dragging the mass slider stays < 0.3 ms (120+ FPS)!
+  // Cache 60-point mass sweep per (CoM shift, pitch angle) so dragging mass stays < 0.3 ms (120+ FPS)!
   if (!cachedEvalState.sweepCache) cachedEvalState.sweepCache = new Map();
-  let sweep = cachedEvalState.sweepCache.get(comShiftPct);
+  const sweepKey = `${comShiftPct}|${pitchDeg}`;
+  let sweep = cachedEvalState.sweepCache.get(sweepKey);
   if (!sweep) {
     sweep = sweepMassThresholds(
-      (m) => evaluateStateAtMass(srcCanvas, rawHands, devices, m, comShiftRatio).risk,
+      (m) => evaluateStateAtMass(srcCanvas, rawHands, devices, m, comShiftRatio, pitchDeg).risk,
       60, 650, 10
     );
-    cachedEvalState.sweepCache.set(comShiftPct, sweep);
+    cachedEvalState.sweepCache.set(sweepKey, sweep);
   }
-  const cur = evaluateStateAtMass(srcCanvas, rawHands, devices, massG, comShiftRatio);
+  const cur = evaluateStateAtMass(srcCanvas, rawHands, devices, massG, comShiftRatio, pitchDeg);
   updateMassThresholdBar(sweep, massG, cur.risk);
   drawOverlay(srcCanvas, cur.solvedHands, cur.comOverlay, true);
 
+  if (isLiveWebcam) {
+    renderLiveFatigueState(cur.mechanics.peakMvcPct, true);
+  } else {
+    renderStaticFatigueProjection(cur.mechanics.peakMvcPct);
+  }
+
+  const pitchTag = pitchDeg >= 0 ? `+${pitchDeg}°` : `${pitchDeg}°`;
   const statusText = cur.solvedHands.length === 2
-    ? `Dual-hand Pure-ONNX SimCC (42 joints, bilateral MyoHand QP, ${massG}g)`
-    : `Pure-ONNX SimCC (${cur.solvedHands[0].anatomical_hand} hand, det=${cur.solvedHands[0].detScore.toFixed(2)}, pres=${cur.solvedHands[0].handPresence.toFixed(2)}) · τ=${cur.mechanics.tippingTorqueNm.toFixed(3)} N·m (${massG}g)`;
+    ? `Dual-hand Pure-ONNX SimCC (42 joints, bilateral MyoHand QP, ${massG}g, ${pitchTag})`
+    : `Pure-ONNX SimCC (${cur.solvedHands[0].anatomical_hand} hand, det=${cur.solvedHands[0].detScore.toFixed(2)}, pres=${cur.solvedHands[0].handPresence.toFixed(2)}) · τ=${cur.mechanics.tippingTorqueNm.toFixed(3)} N·m (${massG}g, ${pitchTag})`;
 
   renderReport({
     valid: true,
@@ -1212,6 +1470,27 @@ function renderReport(result) {
     dualTableWrap.classList.add("hidden");
   }
 
+  if (contactBlock && contactChips) {
+    const contactHand = (result.hands || []).find((h) => Array.isArray(h.fingerContact) && h.fingerContact.length === 5);
+    if (contactHand) {
+      contactBlock.classList.remove("hidden");
+      if (contactPitchBadge) {
+        const pd = contactHand.predictedPitchDeg;
+        contactPitchBadge.textContent = Number.isFinite(pd)
+          ? `Auto 3D pitch: ${pd >= 0 ? "+" : ""}${Math.round(pd)}°`
+          : "v2.0 contact";
+      }
+      contactChips.innerHTML = contactHand.fingerContact.map((prob, idx) => {
+        const pct = Math.round(clamp(prob, 0, 1) * 100);
+        const cls = prob >= 0.55 ? "contact-on" : "contact-off";
+        return `<li class="chip ${cls}">${FINGER_CONTACT_NAMES[idx]} &middot; ${pct}%</li>`;
+      }).join("");
+    } else {
+      contactBlock.classList.add("hidden");
+      contactChips.innerHTML = "";
+    }
+  }
+
   strainChips.innerHTML = result.top3.map(({ name, val }) => {
     const cls = val >= 0.58 ? "high" : val <= 0.28 ? "low" : "mid";
     return `<span class="chip ${cls}">${name.replace(/_/g, " ")} &middot; ${Math.round(val * 100)}%</span>`;
@@ -1293,6 +1572,14 @@ async function runEvaluation(imgEl) {
 
     const instFps = 1000.0 / Math.max(res.elapsedMs, 1);
     updateHud({ ms: res.elapsedMs, fps: instFps });
+    // Auto-initialize 3D viewing pitch from YOHO v2.0 gravity pitch head when available
+    const v2Pitches = res.rawHands.map((h) => h.predictedPitchDeg).filter((v) => Number.isFinite(v));
+    if (v2Pitches.length > 0) {
+      const avgPitch = v2Pitches.reduce((a, b) => a + b, 0) / v2Pitches.length;
+      const snappedPitch = clamp(Math.round(avgPitch / 5) * 5, -75, 90);
+      pitchSlider.value = String(snappedPitch);
+      syncPitchPresetStyles(snappedPitch);
+    }
     cachedEvalState = { srcCanvas, rawHands: res.rawHands, devices: res.devices, occludedHand: null, elapsedMs: res.elapsedMs };
     solveAndRenderFromState();
   } catch (err) {
@@ -1365,6 +1652,9 @@ async function startWebcam() {
     syncActiveExampleStyles();
     emaFps = 0;
     lastReportDomTs = 0;
+    liveFatigueModel.reset();
+    liveFatigueLastTs = performance.now();
+    liveFatigueHistory = [{ t: 0, rc: 100.0, mvc: 0.0 }];
 
     landingView.classList.add("hidden");
     workspaceView.classList.remove("hidden");
@@ -1426,7 +1716,8 @@ async function startWebcam() {
             // Fast canvas-only skeleton refresh between throttled report table updates
             const massG = Number(massSlider.value || DEFAULT_DEVICE_MASS_G);
             const comShiftRatio = Number(comSlider.value || 0) / 100.0;
-            const cur = evaluateStateAtMass(liveFrameCanvas, res.rawHands, res.devices, massG, comShiftRatio);
+            const pitchDeg = Number(pitchSlider.value ?? DEFAULT_PITCH_DEG);
+            const cur = evaluateStateAtMass(liveFrameCanvas, res.rawHands, res.devices, massG, comShiftRatio, pitchDeg);
             drawOverlay(liveFrameCanvas, cur.solvedHands, cur.comOverlay, true);
           }
         } catch (err) {
@@ -1496,6 +1787,37 @@ comSlider.addEventListener("input", () => {
   const v = Number(comSlider.value);
   comVal.textContent = v === 0 ? "0% (uniform)" : (v > 0 ? `+${v}% (top-heavy)` : `${v}% (bottom)`);
   solveAndRenderFromState();
+});
+function syncPitchPresetStyles(val) {
+  pitchVal.textContent = formatPitchLabel(val);
+  pitchPresets.querySelectorAll(".preset-chip").forEach((btn) => {
+    btn.classList.toggle("active", Number(btn.dataset.pitch) === Number(val));
+  });
+}
+pitchSlider.addEventListener("input", () => {
+  syncPitchPresetStyles(pitchSlider.value);
+  solveAndRenderFromState();
+});
+pitchPresets.addEventListener("click", (ev) => {
+  const btn = ev.target.closest(".preset-chip");
+  if (!btn) return;
+  pitchSlider.value = btn.dataset.pitch;
+  syncPitchPresetStyles(pitchSlider.value);
+  solveAndRenderFromState();
+});
+fatigueSpeedWrap.addEventListener("click", (ev) => {
+  const btn = ev.target.closest(".fatigue-speed-btn");
+  if (!btn) return;
+  liveFatigueSpeed = Number(btn.dataset.speed || 1);
+  fatigueSpeedWrap.querySelectorAll(".fatigue-speed-btn").forEach((b) => {
+    b.classList.toggle("active", Number(b.dataset.speed) === liveFatigueSpeed);
+  });
+});
+fatigueResetBtn.addEventListener("click", () => {
+  liveFatigueModel.reset();
+  liveFatigueLastTs = performance.now();
+  liveFatigueHistory = [{ t: 0, rc: 100.0, mvc: 0.0 }];
+  renderLiveFatigueState(0.0, false);
 });
 
 function loadImageFromUrl(url) {

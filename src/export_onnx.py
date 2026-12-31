@@ -164,11 +164,9 @@ def _build_biomech_wrapper(model):
             super().__init__()
             self.model = inner
 
-        def forward(
-            self, image: torch.Tensor
-        ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        def forward(self, image: torch.Tensor):
             out = self.model(image)
-            return (
+            base = (
                 out["scores"],
                 out["muscle_mvc"],
                 out["joint_strain"],
@@ -176,6 +174,9 @@ def _build_biomech_wrapper(model):
                 out["joints_3d"],
                 out["hand_meta"],
             )
+            if getattr(self.model, "enable_v2_heads", False):
+                return base + (out["finger_contact"], out["gravity_pitch"])
+            return base
 
     return _BiomechOnnxWrapper(model)
 
@@ -237,7 +238,17 @@ def export_detector_to_onnx(
     fpn_dim = int(ckpt.get("fpn_dim", 96))
     img_size = int(ckpt.get("img_size", DET_IMG_SIZE))
 
-    model = YOHODetectorNet(backbone_name=backbone, pretrained=False, fpn_dim=fpn_dim, img_size=img_size)
+    is_decoupled = (
+        "reg_preds.0.weight" in state_dict
+        and int(state_dict["reg_preds.0.weight"].shape[0]) >= 8
+    )
+    model = YOHODetectorNet(
+        backbone_name=backbone,
+        pretrained=False,
+        fpn_dim=fpn_dim,
+        img_size=img_size,
+        class_decoupled=is_decoupled,
+    )
     model.load_state_dict(state_dict, strict=True)
     model.eval()
     total_params, _ = model.count_parameters()
@@ -263,12 +274,17 @@ def export_detector_to_onnx(
         output_path,
         metadata={
             "model_name": "YOHO-Detector",
-            "version": "1.0.0",
+            "version": "2.0.0" if is_decoupled else "1.0.0",
             "architecture": f"YOHODetectorNet ({backbone} + BiFPN/PANet)",
             "img_size": str(img_size),
             "fpn_dim": str(fpn_dim),
+            "class_decoupled": "true" if is_decoupled else "false",
             "bn_folded": "false",
-            "license": "research-non-commercial (COCO-WholeBody + FreiHAND)",
+            "license": (
+                "research-non-commercial (COCO-WholeBody + FreiHAND + DexYCB CC BY-NC 4.0)"
+                if is_decoupled
+                else "research-non-commercial (COCO-WholeBody + FreiHAND)"
+            ),
         },
     )
     mb = output_path.stat().st_size / (1024 * 1024)
@@ -312,6 +328,7 @@ def export_to_onnx(
     spatial_size = int(ckpt.get("spatial_size", 64))
     simcc_bins = int(ckpt.get("simcc_bins", 512))
 
+    enable_v2_heads = "head_contact.0.weight" in state_dict
     model = GraspErgonomicsNet(
         backbone_name=backbone,
         pretrained=False,
@@ -319,6 +336,7 @@ def export_to_onnx(
         num_scores=num_scores,
         spatial_size=spatial_size,
         simcc_bins=simcc_bins,
+        enable_v2_heads=enable_v2_heads,
     )
     model.load_state_dict(state_dict, strict=True)
     model.eval()
@@ -331,6 +349,8 @@ def export_to_onnx(
         pt_outs = wrapper(dummy)
 
     output_names = ["scores", "muscle_mvc", "joint_strain", "joints_2d", "joints_3d", "hand_meta"]
+    if enable_v2_heads:
+        output_names.extend(["finger_contact", "gravity_pitch"])
     export_kwargs = dict(
         input_names=["image"],
         output_names=output_names,
@@ -348,13 +368,18 @@ def export_to_onnx(
         output_path,
         metadata={
             "model_name": "YOHO-Biomech",
-            "version": "1.0.0",
+            "version": "2.0.0" if enable_v2_heads else "1.0.0",
             "architecture": f"GraspErgonomicsNet ({backbone} + {spatial_size}x{spatial_size} FPN + {simcc_bins}-bin SimCC)",
             "img_size": str(img_size),
             "spatial_size": str(spatial_size),
             "simcc_bins": str(simcc_bins),
+            "enable_v2_heads": "true" if enable_v2_heads else "false",
             "bn_folded": "false",
-            "license": "research-non-commercial (FreiHAND + COCO-WholeBody)",
+            "license": (
+                "research-non-commercial (FreiHAND + COCO-WholeBody + DexYCB CC BY-NC 4.0)"
+                if enable_v2_heads
+                else "research-non-commercial (FreiHAND + COCO-WholeBody)"
+            ),
         },
     )
     fp32_mb = output_path.stat().st_size / (1024 * 1024)

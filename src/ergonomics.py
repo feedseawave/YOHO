@@ -155,6 +155,11 @@ def check_hand_skeleton_sanity(xyz: np.ndarray, handedness: str = "right") -> Tu
     if palm_width < 0.30 or palm_width > 1.25:
         return False, f"collapsed_palm_width ({palm_width:.2f})"
 
+    # Guard against collinear wrist-index-pinky palm degeneracy (cross product collapsing _palm_frame)
+    palm_cross_area = float(np.linalg.norm(np.cross(pts[5] - pts[0], pts[17] - pts[0]))) / (palm_len * palm_len)
+    if palm_cross_area < 0.12:
+        return False, f"degenerate_collinear_palm ({palm_cross_area:.3f})"
+
     for name, chain in [
         ("index", (5, 6, 7, 8)),
         ("middle", (9, 10, 11, 12)),

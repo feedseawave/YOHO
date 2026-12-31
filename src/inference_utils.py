@@ -119,22 +119,24 @@ def decode_detector_outputs(
     max_hands: int = 2,
     max_devices: int = 3,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-    """Decode `(1, N, 6)` or `(N, 6)` ONNX detector output back to original pixel boxes."""
+    """Decode v2.0 `(1, N, 10)` decoupled or legacy v1.0 `(1, N, 6)` ONNX detector output to pixel boxes."""
     arr = raw_dets[0] if raw_dets.ndim == 3 else raw_dets
     det_sz = meta["det_size"]
     pad_x, pad_y, scale = meta["pad_x"], meta["pad_y"], meta["scale"]
     orig_w, orig_h = meta["orig_w"], meta["orig_h"]
+    is_decoupled = arr.shape[1] >= 10
 
-    boxes_px = np.empty((arr.shape[0], 4), dtype=np.float32)
-    boxes_px[:, 0] = np.clip((arr[:, 0] * det_sz - pad_x) / scale, 0.0, orig_w)
-    boxes_px[:, 1] = np.clip((arr[:, 1] * det_sz - pad_y) / scale, 0.0, orig_h)
-    boxes_px[:, 2] = np.clip((arr[:, 2] * det_sz - pad_x) / scale, 0.0, orig_w)
-    boxes_px[:, 3] = np.clip((arr[:, 3] * det_sz - pad_y) / scale, 0.0, orig_h)
+    def map_boxes(raw_b: np.ndarray) -> np.ndarray:
+        b = np.empty((raw_b.shape[0], 4), dtype=np.float32)
+        b[:, 0] = np.clip((raw_b[:, 0] * det_sz - pad_x) / scale, 0.0, orig_w)
+        b[:, 1] = np.clip((raw_b[:, 1] * det_sz - pad_y) / scale, 0.0, orig_h)
+        b[:, 2] = np.clip((raw_b[:, 2] * det_sz - pad_x) / scale, 0.0, orig_w)
+        b[:, 3] = np.clip((raw_b[:, 3] * det_sz - pad_y) / scale, 0.0, orig_h)
+        return b
 
-    valid_size = ((boxes_px[:, 2] - boxes_px[:, 0]) >= 8.0) & ((boxes_px[:, 3] - boxes_px[:, 1]) >= 8.0)
-
-    def extract_cls(col_idx: int, thresh: float, max_k: int, label: str) -> List[Dict[str, Any]]:
-        sc = arr[:, col_idx]
+    def extract_cls(raw_b: np.ndarray, sc: np.ndarray, thresh: float, max_k: int, label: str) -> List[Dict[str, Any]]:
+        boxes_px = map_boxes(raw_b)
+        valid_size = ((boxes_px[:, 2] - boxes_px[:, 0]) >= 8.0) & ((boxes_px[:, 3] - boxes_px[:, 1]) >= 8.0)
         mask = valid_size & (sc >= thresh)
         if not np.any(mask):
             return []
@@ -153,6 +155,10 @@ def decode_detector_outputs(
             })
         return results
 
-    hands = extract_cls(4, hand_thresh, max_hands, "hand")
-    devices = extract_cls(5, device_thresh, max_devices, "device")
+    if is_decoupled:
+        hands = extract_cls(arr[:, 0:4], arr[:, 4], hand_thresh, max_hands, "hand")
+        devices = extract_cls(arr[:, 5:9], arr[:, 9], device_thresh, max_devices, "device")
+    else:
+        hands = extract_cls(arr[:, 0:4], arr[:, 4], hand_thresh, max_hands, "hand")
+        devices = extract_cls(arr[:, 0:4], arr[:, 5], device_thresh, max_devices, "device")
     return hands, devices

@@ -10,7 +10,7 @@
   />
   <title>YOHO — Musculoskeletal Grasp Mechanics</title>
   <meta name="description" content="100% Pure-ONNX WebGPU & WASM client-side 39-muscle MyoHand %MVC recruitment, Newtonian tipping torque (N·m), live webcam tracking, and mass-discomfort threshold sweep." />
-  <link rel="stylesheet" href="style.css?v=1.1.0" />
+  <link rel="stylesheet" href="style.css?v=2.0.0" />
   <script
     src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.21.0/dist/ort.webgpu.min.js"
     integrity="sha384-8yB7cgdjPWHEwbXDOCkpKwoc5reLzhgb5d/x1SjOP2u3/ISOWaSkqZkLs7lzP3ND"
@@ -34,14 +34,14 @@
     <span class="hud-sep" aria-hidden="true"></span>
     <span class="hud-metric" id="hudMs">-- ms</span>
     <span class="hud-sep" aria-hidden="true"></span>
-    <span class="hud-metric hud-size" id="hudSize">58.7 MB</span>
+    <span class="hud-metric hud-size" id="hudSize">59.0 MB</span>
   </div>
 
   <div class="page" id="pageRoot">
     <!-- ========== LANDING STATE ========== -->
     <main class="landing" id="landingView">
       <div class="landing-head">
-        <p class="eyebrow">WEBGPU &amp; WASM &middot; PURE ONNX &middot; MYOHAND 39-MUSCLE QP &middot; ZERO MEDIAPIPE</p>
+        <p class="eyebrow">WEBGPU &amp; WASM &middot; PURE ONNX &middot; MYOHAND 39-MUSCLE QP &middot; 100% LOCAL</p>
         <h1 class="wordmark">YOHO <span class="wordmark-sub">You Only Hold Once</span></h1>
         <p class="lead">
           Solve 39-muscle <code>%MVC</code> recruitment, Newtonian tipping torque (<code>N&middot;m</code>), and the exact device weight (<code>g</code>) where static hold triggers discomfort &mdash; locally from a photo or live webcam.
@@ -165,6 +165,20 @@
               </div>
               <input type="range" id="comSlider" min="-22" max="22" step="1" value="0" />
             </div>
+
+            <div class="phys-ctrl phys-ctrl-wide phys-ctrl-divider">
+              <div class="phys-ctrl-head">
+                <label for="pitchSlider">3D gravity pitch (viewing tilt &amp; posture)</label>
+                <span class="phys-val" id="pitchVal">+55&deg; (Seated)</span>
+              </div>
+              <input type="range" id="pitchSlider" min="-75" max="90" step="5" value="55" />
+              <div class="mass-presets" id="pitchPresets">
+                <button type="button" class="preset-chip" data-pitch="15">Desk Flat 15&deg;</button>
+                <button type="button" class="preset-chip active" data-pitch="55">Seated 55&deg;</button>
+                <button type="button" class="preset-chip" data-pitch="90">Upright 90&deg;</button>
+                <button type="button" class="preset-chip" data-pitch="-65">Lying Overhead &minus;65&deg;</button>
+              </div>
+            </div>
           </div>
 
           <div class="ws-examples-wrap">
@@ -236,6 +250,38 @@
               </div>
             </div>
 
+            <!-- 3CC-r Dynamic Muscle Fatigue & Recovery Trajectory (Xia & Frey-Law 2008 / Looft 2018) -->
+            <div class="block" id="fatigueBlock">
+              <div class="block-title-row">
+                <h2 class="block-title">3CC-r dynamic fatigue &amp; recovery</h2>
+                <span class="fatigue-mode-tag" id="fatigueModeTag">5-MIN PROJECTION</span>
+              </div>
+              <div class="fatigue-stats">
+                <div class="fatigue-stat">
+                  <span class="mech-k">Remaining capacity</span>
+                  <span class="mech-v" id="fatigueCapacityVal">100.0%</span>
+                </div>
+                <div class="fatigue-stat">
+                  <span class="mech-k">Dynamic state</span>
+                  <span class="mech-v" id="fatigueStatusVal">Sustainable</span>
+                </div>
+                <div class="fatigue-stat">
+                  <span class="mech-k">Window</span>
+                  <span class="mech-v" id="fatigueTimerVal">0&ndash;5 min</span>
+                </div>
+              </div>
+              <div class="fatigue-canvas-wrap">
+                <canvas id="fatigueCanvas" width="380" height="92" aria-label="3CC-r remaining muscle capacity chart"></canvas>
+              </div>
+              <div class="fatigue-controls hidden" id="fatigueSpeedWrap">
+                <span class="fatigue-speed-label">Sim speed</span>
+                <button type="button" class="preset-chip fatigue-speed-btn active" data-speed="1">1&times; Real-time</button>
+                <button type="button" class="preset-chip fatigue-speed-btn" data-speed="5">5&times;</button>
+                <button type="button" class="preset-chip fatigue-speed-btn" data-speed="10">10&times;</button>
+                <button type="button" class="preset-chip" id="fatigueResetBtn">Reset</button>
+              </div>
+            </div>
+
             <!-- 6 Anatomical MyoHand Muscle Groups (%MVC) -->
             <div class="block">
               <div class="block-title-row">
@@ -261,6 +307,14 @@
               </table>
             </div>
 
+            <div class="block hidden" id="contactBlock">
+              <div class="block-title-row">
+                <h2 class="block-title">5-finger object contact</h2>
+                <span class="rohmert-legend" id="contactPitchBadge">Auto 3D pitch</span>
+              </div>
+              <ul class="chips contact-chips" id="contactChips" role="list"></ul>
+            </div>
+
             <div class="block">
               <h2 class="block-title">Peak joint kinematic load</h2>
               <div class="chips" id="strainChips"></div>
@@ -275,9 +329,9 @@
           <details class="method-note">
             <summary>Physics model, thresholds &amp; boundaries</summary>
             <p>
-              <strong>1. Pure-ONNX Detection (<code>yoho_det.onnx</code>):</strong> Self-trained 4.58M anchor-free BiFPN locates 0&ndash;2 hands and handheld devices while rejecting open-world non-hand scenes and standalone desk phones (zero MediaPipe or TFLite).<br />
-              <strong>2. Sub-Pixel SimCC &amp; 3D Pose (<code>yoho_biomech.onnx</code>):</strong> 10.76M ConvNeXt-Pico 64&times;64 FPN + 512-bin SimCC predicts 21/42-joint 2D coordinates, 3D palm-normalized pose, baseline postural <code>%MVC</code>, and a second open-world <code>hand_presence</code> check.<br />
-              <strong>3. MyoHand 39-Muscle Equilibrium &amp; Rohmert Endurance:</strong> Solves Crowninshield &amp; Brand (1981) minimum-fatigue quadratic muscle recruitment across the 23-DoF &times; 39-muscle <code>MyoHand</code> moment-arm &amp; isometric force tables (<code>myohub/myo_sim</code> Apache-2.0; OpenSim MoBL-ARMS, Holzbaur et al., 2005) against Newtonian gravitational torque <code>&tau; = m g d<sub>&perp;</sub></code>. Discomfort risk is flagged objectively when &ge;2 mechanical/physiological criteria exceed sustained limits (<code>15% MVC</code> Rohmert limit, <code>0.045 N&middot;m</code> torque, <code>5.0 N</code> clamp, or <code>58%</code> joint ROM load) or when any single factor reaches severe overload.<br />
+              <strong>1. Pure-ONNX Detection (<code>yoho_det.onnx</code>, v2.0):</strong> Self-trained 4.58M class-decoupled anchor-free BiFPN (10-column decoupled hand &amp; device regression) locates 0&ndash;2 hands and handheld devices while rejecting open-world non-hand scenes and standalone desk phones.<br />
+              <strong>2. Sub-Pixel SimCC, 3D Pose, Contact &amp; Pitch (<code>yoho_biomech.onnx</code>, v2.0):</strong> 10.83M ConvNeXt-Pico 64&times;64 FPN + 512-bin SimCC with 2D-aligned residual 3D refinement predicts 21/42-joint 2D coordinates, 3D palm-normalized pose, 5-finger object contact probabilities, 3D gravity viewing pitch, baseline postural <code>%MVC</code>, and a second open-world <code>hand_presence</code> check.<br />
+              <strong>3. Exact-BPP MyoHand 39-Muscle Equilibrium &amp; 3CC-r / Rohmert Endurance:</strong> Solves Crowninshield &amp; Brand (1981) minimum-fatigue quadratic muscle recruitment via Exact Active-Set Block Principal Pivoting across the 23-DoF &times; 39-muscle <code>MyoHand</code> moment-arm &amp; isometric force tables (<code>myohub/myo_sim</code> Apache-2.0; OpenSim MoBL-ARMS, Holzbaur et al., 2005) against Newtonian gravitational torque <code>&tau; = m g d<sub>&perp;</sub></code>, modulated by v2.0 5-finger contact and 3D viewing pitch. Discomfort risk is flagged objectively when &ge;2 criteria exceed sustained limits (<code>15% MVC</code> Rohmert limit, <code>0.045 N&middot;m</code> torque, <code>5.0 N</code> clamp, or <code>58%</code> joint ROM load) or when any single factor reaches severe overload.<br />
               <em>Boundaries:</em> Outputs are quasi-static biomechanical simulation estimates using population-average anatomical tables &mdash; not surface EMG recordings or subjective ratings. Single-view 2D photos assume an 85 mm reference palm length for metric scaling and cannot observe skin moisture, micro-slip, or individual hand strength.
             </p>
           </details>
@@ -292,11 +346,11 @@
         &middot;
         <a href="https://huggingface.co/feedseawave/YOHO" target="_blank" rel="noopener">Model</a>
         &middot;
-        <span>MIT code &middot; MyoHand tables (Apache 2.0) &middot; Research weights (FreiHAND / COCO-WholeBody)</span>
+        <span>MIT code &middot; MyoHand tables (Apache 2.0) &middot; Research weights (FreiHAND / COCO-WholeBody / DexYCB CC BY-NC 4.0)</span>
       </span>
     </footer>
   </div>
 
-  <script type="module" src="app.js?v=1.1.0"></script>
+  <script type="module" src="app.js?v=2.0.0"></script>
 </body>
 </html>

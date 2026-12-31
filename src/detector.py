@@ -1,18 +1,17 @@
-"""Pure-ONNX Open-World Hand & Handheld-Device Anchor-Free Detector (YOHO v1.0 — Stage 1).
+"""Pure-ONNX Open-World Hand & Handheld-Device Anchor-Free Detector (YOHO v2.0 — Stage 1).
 
-Eliminates MediaPipe Palm/Hand Detector AND EfficientDet-Lite0 TFLite completely with a single
-self-owned, Apache-2.0-backbone (`mobilenetv3_large_100.ra_in1k`) anchor-free PANet detector:
+Self-owned, Apache-2.0-backbone (`mobilenetv3_large_100.ra_in1k`) anchor-free PANet detector:
   - Input : `(B, 3, 384, 384)` ImageNet-normalized letterboxed RGB tensor
-  - Output: `detections` `(B, 3024, 6)` in `[0, 1]` letterbox space:
-            `[x1, y1, x2, y2, hand_score, device_score]`
-  - Classes:
-      * 0: `hand`   (detects 0, 1, 2+ human hands from 5% distant shots to 98% macro close-ups)
-      * 1: `device` (`cell phone`, `remote`, `mouse`, handheld controller/tool)
-  - Loss: Task-Aligned Quality Focal Loss (QFL, where target confidence = box IoU) + GIoU Loss,
-          trained across COCO 2017 + COCO-WholeBody (including 50k+ real hand-free open-world
-          negatives: food/croissants, coffee cups, desks, laptops, pets, rooms) + macro hand+phone grasps.
-
-Runs in ~5-6 ms on desktop CPU (`onnxruntime`) and ~55 ms in browser WebAssembly (`onnxruntime-web`).
+  - v2.0 Class-Decoupled Output (`class_decoupled=True`, default):
+      `detections` `(B, 3024, 10)` in `[0, 1]` letterbox space:
+      `[hand_x1, hand_y1, hand_x2, hand_y2, hand_score, dev_x1, dev_y1, dev_x2, dev_y2, dev_score]`
+      Eliminates cross-class box-regression & center-assignment contention when hands and handheld
+      devices overlap concentrically.
+  - Legacy v1.0 Output (`class_decoupled=False`, backward-compatible with v1.0 weights):
+      `detections` `(B, 3024, 6)`: `[x1, y1, x2, y2, hand_score, device_score]`
+  - Loss: Per-class Task-Aligned Quality Focal Loss (QFL) + GIoU Loss with non-zero floor on
+      zero-IoU small-target anchors, unclamped raw coordinates in `forward_raw()`, and FP32 box
+      decoding immune to BF16 quantization and FP16 softplus overflow.
 """
 
 from __future__ import annotations
@@ -43,7 +42,7 @@ class _ConvBNAct(nn.Module):
 
 
 class YOHODetectorNet(nn.Module):
-    """Lightweight 3.5M-param Anchor-Free Bi-Directional FPN Detector for `hand` + `device`."""
+    """Lightweight Anchor-Free Bi-Directional FPN Detector for `hand` + `device`."""
 
     def __init__(
         self,
@@ -52,12 +51,14 @@ class YOHODetectorNet(nn.Module):
         fpn_dim: int = 96,
         num_classes: int = 2,
         img_size: int = DET_IMG_SIZE,
+        class_decoupled: bool = True,
     ) -> None:
         super().__init__()
         self.backbone_name = backbone_name
         self.fpn_dim = fpn_dim
         self.num_classes = num_classes
         self.img_size = img_size
+        self.class_decoupled = class_decoupled
 
         self.backbone = timm.create_model(
             backbone_name,
@@ -91,8 +92,9 @@ class YOHODetectorNet(nn.Module):
             nn.Sequential(_ConvBNAct(fpn_dim, fpn_dim, k=3), _ConvBNAct(fpn_dim, fpn_dim, k=3))
             for _ in range(3)
         ])
+        reg_out_ch = (4 * num_classes) if class_decoupled else 4
         self.cls_preds = nn.ModuleList([nn.Conv2d(fpn_dim, num_classes, kernel_size=1) for _ in range(3)])
-        self.reg_preds = nn.ModuleList([nn.Conv2d(fpn_dim, 4, kernel_size=1) for _ in range(3)])
+        self.reg_preds = nn.ModuleList([nn.Conv2d(fpn_dim, reg_out_ch, kernel_size=1) for _ in range(3)])
         self.reg_scales = nn.ParameterList([nn.Parameter(torch.ones(1, dtype=torch.float32)) for _ in range(3)])
 
         # Initialize focal classification bias to prior p=0.01 -> clean low false-positive start
@@ -123,7 +125,13 @@ class YOHODetectorNet(nn.Module):
         return total, trainable
 
     def forward_raw(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Return raw `(cls_logits (B, N, 2), boxes_norm (B, N, 4))` for training loss & decoding."""
+        """Return unclamped FP32 `(cls_logits (B, N, C), boxes_norm)` for training loss & decoding.
+
+        When `class_decoupled=True`, `boxes_norm` has shape `(B, N, C, 4)`; otherwise `(B, N, 4)`.
+        Coordinates are NOT clamped to `[0, 1]` here so out-of-bounds border anchors preserve exact
+        non-zero GIoU gradients from step 0. All box decoding runs in FP32 to prevent BF16 2 px
+        step quantization and FP16 softplus overflow.
+        """
         f3, f4, f5 = self.backbone(x)
         p5 = self.lat5(f5)
         p4 = self.td4(self.lat4(f4) + F.interpolate(p5, size=f4.shape[-2:], mode="nearest"))
@@ -133,35 +141,58 @@ class YOHODetectorNet(nn.Module):
         n4 = self.bu4(p4 + self.down3(n3))
         n5 = self.bu5(p5 + self.down4(n4))
 
-        cls_outs = []
-        reg_outs = []
+        raw_cls_list = []
+        raw_reg_list = []
         for idx, feat in enumerate((n3, n4, n5)):
-            c_logit = self.cls_preds[idx](self.cls_towers[idx](feat))  # (B, 2, H, W)
-            r_raw = self.reg_preds[idx](self.reg_towers[idx](feat))    # (B, 4, H, W)
-            r_dist = F.softplus(r_raw * self.reg_scales[idx])          # positive ltrb in stride units
+            raw_cls_list.append(self.cls_preds[idx](self.cls_towers[idx](feat)))
+            raw_reg_list.append(self.reg_preds[idx](self.reg_towers[idx](feat)))
 
-            cls_outs.append(c_logit.flatten(2).transpose(1, 2))        # (B, H*W, 2)
-            reg_outs.append(r_dist.flatten(2).transpose(1, 2))         # (B, H*W, 4)
+        with torch.amp.autocast(device_type=x.device.type, enabled=False):
+            cls_outs = []
+            reg_outs = []
+            for idx, (c_logit, r_raw) in enumerate(zip(raw_cls_list, raw_reg_list)):
+                r_dist = F.softplus(r_raw.float() * self.reg_scales[idx].float())
+                cls_outs.append(c_logit.float().flatten(2).transpose(1, 2))  # (B, H*W, C)
+                reg_outs.append(r_dist.flatten(2).transpose(1, 2))           # (B, H*W, 4*C or 4)
 
-        cls_logits = torch.cat(cls_outs, dim=1)                        # (B, N, 2)
-        ltrb_px = torch.cat(reg_outs, dim=1) * self.grid_strides_px.unsqueeze(0)  # (B, N, 4)
+            cls_logits = torch.cat(cls_outs, dim=1)                          # (B, N, C)
+            strides_f = self.grid_strides_px.float().unsqueeze(0)            # (1, N, 1)
+            cx = self.grid_centers_px[:, 0].float().view(1, -1)
+            cy = self.grid_centers_px[:, 1].float().view(1, -1)
+            inv_sz = 1.0 / float(self.img_size)
 
-        cx = self.grid_centers_px[:, 0].view(1, -1)
-        cy = self.grid_centers_px[:, 1].view(1, -1)
-        inv_sz = 1.0 / float(self.img_size)
-
-        x1 = torch.clamp((cx - ltrb_px[:, :, 0]) * inv_sz, 0.0, 1.0)
-        y1 = torch.clamp((cy - ltrb_px[:, :, 1]) * inv_sz, 0.0, 1.0)
-        x2 = torch.clamp((cx + ltrb_px[:, :, 2]) * inv_sz, 0.0, 1.0)
-        y2 = torch.clamp((cy + ltrb_px[:, :, 3]) * inv_sz, 0.0, 1.0)
-        boxes_norm = torch.stack([x1, y1, x2, y2], dim=-1)             # (B, N, 4)
+            if self.class_decoupled:
+                B, N, _ = cls_logits.shape
+                ltrb_px = torch.cat(reg_outs, dim=1).reshape(B, N, self.num_classes, 4) * strides_f.unsqueeze(-1)
+                cx_c = cx.unsqueeze(-1)
+                cy_c = cy.unsqueeze(-1)
+                x1 = (cx_c - ltrb_px[:, :, :, 0]) * inv_sz
+                y1 = (cy_c - ltrb_px[:, :, :, 1]) * inv_sz
+                x2 = (cx_c + ltrb_px[:, :, :, 2]) * inv_sz
+                y2 = (cy_c + ltrb_px[:, :, :, 3]) * inv_sz
+                boxes_norm = torch.stack([x1, y1, x2, y2], dim=-1)           # (B, N, C, 4)
+            else:
+                ltrb_px = torch.cat(reg_outs, dim=1) * strides_f             # (B, N, 4)
+                x1 = (cx - ltrb_px[:, :, 0]) * inv_sz
+                y1 = (cy - ltrb_px[:, :, 1]) * inv_sz
+                x2 = (cx + ltrb_px[:, :, 2]) * inv_sz
+                y2 = (cy + ltrb_px[:, :, 3]) * inv_sz
+                boxes_norm = torch.stack([x1, y1, x2, y2], dim=-1)           # (B, N, 4)
         return cls_logits, boxes_norm
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """ONNX inference entry point: returns `(B, N, 6)` `[x1, y1, x2, y2, hand_score, device_score]`."""
+        """ONNX inference entry point: clamped `[0, 1]` boxes + sigmoid scores.
+
+        - `class_decoupled=True`: `(B, N, C*5)` `[h_x1..h_y2, h_sc, d_x1..d_y2, d_sc]`
+        - `class_decoupled=False`: `(B, N, 6)` `[x1, y1, x2, y2, hand_sc, device_sc]`
+        """
         cls_logits, boxes_norm = self.forward_raw(x)
         scores = torch.sigmoid(cls_logits)
-        return torch.cat([boxes_norm, scores], dim=-1)
+        boxes_clamped = boxes_norm.clamp(0.0, 1.0)
+        if self.class_decoupled:
+            per_cls = torch.cat([boxes_clamped, scores.unsqueeze(-1)], dim=-1)  # (B, N, C, 5)
+            return per_cls.flatten(2)                                           # (B, N, C*5)
+        return torch.cat([boxes_clamped, scores], dim=-1)
 
 
 def box_iou_pairwise(boxes1: torch.Tensor, boxes2: torch.Tensor, eps: float = 1e-7) -> torch.Tensor:
@@ -200,14 +231,94 @@ def giou_loss_aligned(pred: torch.Tensor, target: torch.Tensor, eps: float = 1e-
 
 
 class YOHODetectorLoss(nn.Module):
-    """Task-Aligned Quality Focal Loss (QFL) + GIoU Loss with Dynamic Top-K Center Assignment."""
+    """Per-Class Task-Aligned QFL + GIoU Loss with Non-Zero Floor for Zero-IoU Anchors."""
 
-    def __init__(self, topk: int = 11, qfl_beta: float = 2.0, w_qfl: float = 1.5, w_giou: float = 2.2) -> None:
+    def __init__(
+        self,
+        topk: int = 11,
+        qfl_beta: float = 2.0,
+        w_qfl: float = 1.5,
+        w_giou: float = 2.2,
+        min_reg_weight: float = 0.10,
+        min_cls_quality: float = 0.05,
+    ) -> None:
         super().__init__()
         self.topk = topk
         self.qfl_beta = qfl_beta
         self.w_qfl = w_qfl
         self.w_giou = w_giou
+        self.min_reg_weight = min_reg_weight
+        self.min_cls_quality = min_cls_quality
+
+    def _assign_and_accumulate(
+        self,
+        cls_logits_b: torch.Tensor,
+        pred_boxes_b: torch.Tensor,
+        gt_b: torch.Tensor,
+        gt_l: torch.Tensor,
+        target_scores_b: torch.Tensor,
+        cx: torch.Tensor,
+        cy: torch.Tensor,
+        k_top: int,
+        class_id: int | None,
+    ) -> Tuple[List[torch.Tensor], List[torch.Tensor], torch.Tensor]:
+        """Run vectorized Top-K center assignment on one class (decoupled) or all classes (legacy)."""
+        device = cls_logits_b.device
+        N = cls_logits_b.shape[0]
+        M = gt_b.shape[0]
+        in_box = (
+            (cx >= gt_b[:, 0].unsqueeze(0))
+            & (cx <= gt_b[:, 2].unsqueeze(0))
+            & (cy >= gt_b[:, 1].unsqueeze(0))
+            & (cy <= gt_b[:, 3].unsqueeze(0))
+        )  # (N, M)
+
+        with torch.no_grad():
+            probs = torch.sigmoid(cls_logits_b)  # (N, C)
+            cls_p = probs[:, class_id : class_id + 1].expand(N, M) if class_id is not None else probs[:, gt_l]
+            ious = box_iou_pairwise(pred_boxes_b, gt_b).clamp(min=0.0, max=1.0)  # (N, M)
+            align = torch.where(
+                in_box,
+                (cls_p.clamp(min=1e-6) ** 0.5) * (ious ** 1.5) + 1e-4,
+                torch.zeros_like(ious),
+            )
+            no_in = ~in_box.any(dim=0, keepdim=True)  # (1, M)
+            gcx = 0.5 * (gt_b[:, 0] + gt_b[:, 2]).unsqueeze(0)
+            gcy = 0.5 * (gt_b[:, 1] + gt_b[:, 3]).unsqueeze(0)
+            inv_d2 = 1e-6 / (1.0 + (cx - gcx) ** 2 + (cy - gcy) ** 2)
+            score_mat = torch.where(no_in, inv_d2, align)
+
+            top_vals, top_idx = torch.topk(score_mat, k=k_top, dim=0, largest=True)
+            pos_mask = torch.zeros((N, M), dtype=torch.bool, device=device)
+            row_rank = torch.arange(k_top, device=device).unsqueeze(1)
+            valid_top = (top_vals > 0.0) & ((~no_in) | (row_rank < 3))
+            pos_mask.scatter_(0, top_idx, valid_top)
+
+            any_pos = pos_mask.any(dim=1)
+            masked_ious = torch.where(pos_mask, ious + 1e-5, torch.zeros_like(ious))
+            best_gt = masked_ious.argmax(dim=1)
+
+        fg_idx = torch.nonzero(any_pos, as_tuple=False).squeeze(1)
+        if fg_idx.shape[0] == 0:
+            return [], [], torch.zeros((), dtype=torch.float32, device=device)
+
+        matched_gt_idx = best_gt[fg_idx]
+        matched_boxes = gt_b[matched_gt_idx]
+        g_loss, real_iou = giou_loss_aligned(pred_boxes_b[fg_idx], matched_boxes)
+
+        # Non-zero floor guarantees GIoU pulls non-overlapping (IoU==0) & fallback tiny-target anchors
+        # and prevents positive foreground anchors from being inverted into pure negative QFL targets.
+        quality = real_iou.detach().clamp(0.0, 1.0)
+        cls_target = quality.clamp(min=self.min_cls_quality)
+        reg_weight = quality.clamp(min=self.min_reg_weight)
+
+        if class_id is not None:
+            target_scores_b[fg_idx, class_id] = cls_target
+        else:
+            matched_labels = gt_l[matched_gt_idx]
+            target_scores_b[fg_idx, matched_labels] = cls_target
+
+        return [g_loss * reg_weight], [reg_weight], cls_target.sum()
 
     def forward(
         self,
@@ -217,75 +328,63 @@ class YOHODetectorLoss(nn.Module):
         gt_labels_list: List[torch.Tensor],
         grid_centers_norm: torch.Tensor,
     ) -> Dict[str, torch.Tensor]:
-        """Compute QFL + GIoU across a batch containing 0..M ground-truth boxes per image (vectorized, FP32-safe)."""
+        """Compute QFL + GIoU across a batch containing 0..M ground-truth boxes per image (FP32-safe)."""
         cls_logits = cls_logits.float()
         pred_boxes = pred_boxes.float()
         B, N, C = cls_logits.shape
         device = cls_logits.device
+        is_decoupled = pred_boxes.ndim == 4
         target_scores = torch.zeros((B, N, C), dtype=torch.float32, device=device)
 
-        giou_losses = []
-        giou_weights = []
+        giou_losses: List[torch.Tensor] = []
+        giou_weights: List[torch.Tensor] = []
         num_fg = torch.zeros((), dtype=torch.float32, device=device)
-        cx = grid_centers_norm[:, 0].unsqueeze(1)  # (N, 1)
-        cy = grid_centers_norm[:, 1].unsqueeze(1)  # (N, 1)
+        cx = grid_centers_norm[:, 0].float().unsqueeze(1)  # (N, 1)
+        cy = grid_centers_norm[:, 1].float().unsqueeze(1)  # (N, 1)
         k_top = min(self.topk, N)
 
         for b in range(B):
-            gt_b = gt_boxes_list[b]    # (M, 4) in [0, 1]
-            gt_l = gt_labels_list[b]   # (M,) in {0, 1}
+            gt_b = gt_boxes_list[b].float()
+            gt_l = gt_labels_list[b].long()
             if gt_b.shape[0] == 0:
                 continue
 
-            M = gt_b.shape[0]
-            in_box = (
-                (cx >= gt_b[:, 0].unsqueeze(0))
-                & (cx <= gt_b[:, 2].unsqueeze(0))
-                & (cy >= gt_b[:, 1].unsqueeze(0))
-                & (cy <= gt_b[:, 3].unsqueeze(0))
-            )  # (N, M)
+            if is_decoupled:
+                # Independent per-class Top-K assignment: concentric hand & device boxes NEVER cancel each other!
+                for c in range(C):
+                    c_mask = gt_l == c
+                    if not bool(c_mask.any().item()):
+                        continue
+                    gl, gw, fg_c = self._assign_and_accumulate(
+                        cls_logits[b],
+                        pred_boxes[b, :, c, :],
+                        gt_b[c_mask],
+                        gt_l[c_mask],
+                        target_scores[b],
+                        cx,
+                        cy,
+                        k_top,
+                        class_id=c,
+                    )
+                    giou_losses.extend(gl)
+                    giou_weights.extend(gw)
+                    num_fg = num_fg + fg_c
+            else:
+                gl, gw, fg_c = self._assign_and_accumulate(
+                    cls_logits[b],
+                    pred_boxes[b],
+                    gt_b,
+                    gt_l,
+                    target_scores[b],
+                    cx,
+                    cy,
+                    k_top,
+                    class_id=None,
+                )
+                giou_losses.extend(gl)
+                giou_weights.extend(gw)
+                num_fg = num_fg + fg_c
 
-            with torch.no_grad():
-                probs = torch.sigmoid(cls_logits[b])  # (N, C)
-                cls_p = probs[:, gt_l]                # (N, M)
-                ious = box_iou_pairwise(pred_boxes[b], gt_b).clamp(min=0.0, max=1.0)  # (N, M)
-                # Vectorized task-alignment metric across all M boxes with zero CUDA-CPU syncs!
-                align = torch.where(in_box, (cls_p.clamp(min=1e-6) ** 0.5) * (ious ** 1.5) + 1e-4, torch.zeros_like(ious))
-                # Fallback for tiny boxes with no grid center inside: score by inverse squared center distance
-                no_in = ~in_box.any(dim=0, keepdim=True)  # (1, M)
-                gcx = 0.5 * (gt_b[:, 0] + gt_b[:, 2]).unsqueeze(0)
-                gcy = 0.5 * (gt_b[:, 1] + gt_b[:, 3]).unsqueeze(0)
-                inv_d2 = 1e-6 / (1.0 + (cx - gcx) ** 2 + (cy - gcy) ** 2)
-                score_mat = torch.where(no_in, inv_d2, align)
-
-                top_vals, top_idx = torch.topk(score_mat, k=k_top, dim=0, largest=True)
-                pos_mask = torch.zeros((N, M), dtype=torch.bool, device=device)
-                # For fallback columns keep only 3 nearest centers; for normal columns keep positive alignment scores
-                row_rank = torch.arange(k_top, device=device).unsqueeze(1)
-                valid_top = (top_vals > 0.0) & ((~no_in) | (row_rank < 3))
-                pos_mask.scatter_(0, top_idx, valid_top)
-
-                # Resolve multi-GT overlap by keeping the GT with highest IoU
-                any_pos = pos_mask.any(dim=1)
-                masked_ious = torch.where(pos_mask, ious + 1e-5, torch.zeros_like(ious))
-                best_gt = masked_ious.argmax(dim=1)  # (N,)
-
-            fg_idx = torch.nonzero(any_pos, as_tuple=False).squeeze(1)
-            if fg_idx.shape[0] == 0:
-                continue
-            matched_gt_idx = best_gt[fg_idx]
-            matched_boxes = gt_b[matched_gt_idx]
-            matched_labels = gt_l[matched_gt_idx]
-
-            g_loss, real_iou = giou_loss_aligned(pred_boxes[b, fg_idx], matched_boxes)
-            quality = real_iou.detach().clamp(0.0, 1.0)
-            target_scores[b, fg_idx, matched_labels] = quality
-
-            giou_losses.append(g_loss * quality)
-            giou_weights.append(quality)
-            num_fg = num_fg + quality.sum()
-
-        # Quality Focal Loss across ALL B * N * C entries (including 100% negative open-world images!)
         pred_prob = torch.sigmoid(cls_logits)
         scale_factor = torch.abs(target_scores - pred_prob) ** self.qfl_beta
         bce = F.binary_cross_entropy_with_logits(cls_logits, target_scores, reduction="none")
@@ -363,22 +462,24 @@ def decode_detector_outputs(
     max_hands: int = 2,
     max_devices: int = 3,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-    """Decode `(1, N, 6)` or `(N, 6)` ONNX detector output back to original pixel boxes."""
+    """Decode v2.0 `(B, N, 10)` decoupled or legacy v1.0 `(B, N, 6)` ONNX detector output to pixel boxes."""
     arr = raw_dets[0] if raw_dets.ndim == 3 else raw_dets
     det_sz = meta["det_size"]
     pad_x, pad_y, scale = meta["pad_x"], meta["pad_y"], meta["scale"]
     orig_w, orig_h = meta["orig_w"], meta["orig_h"]
+    is_decoupled = arr.shape[1] >= 10
 
-    boxes_px = np.empty((arr.shape[0], 4), dtype=np.float32)
-    boxes_px[:, 0] = np.clip((arr[:, 0] * det_sz - pad_x) / scale, 0.0, orig_w)
-    boxes_px[:, 1] = np.clip((arr[:, 1] * det_sz - pad_y) / scale, 0.0, orig_h)
-    boxes_px[:, 2] = np.clip((arr[:, 2] * det_sz - pad_x) / scale, 0.0, orig_w)
-    boxes_px[:, 3] = np.clip((arr[:, 3] * det_sz - pad_y) / scale, 0.0, orig_h)
+    def map_boxes(raw_b: np.ndarray) -> np.ndarray:
+        b = np.empty((raw_b.shape[0], 4), dtype=np.float32)
+        b[:, 0] = np.clip((raw_b[:, 0] * det_sz - pad_x) / scale, 0.0, orig_w)
+        b[:, 1] = np.clip((raw_b[:, 1] * det_sz - pad_y) / scale, 0.0, orig_h)
+        b[:, 2] = np.clip((raw_b[:, 2] * det_sz - pad_x) / scale, 0.0, orig_w)
+        b[:, 3] = np.clip((raw_b[:, 3] * det_sz - pad_y) / scale, 0.0, orig_h)
+        return b
 
-    valid_size = ((boxes_px[:, 2] - boxes_px[:, 0]) >= 8.0) & ((boxes_px[:, 3] - boxes_px[:, 1]) >= 8.0)
-
-    def extract_cls(col_idx: int, thresh: float, max_k: int, label: str) -> List[Dict[str, Any]]:
-        sc = arr[:, col_idx]
+    def extract_cls(raw_b: np.ndarray, sc: np.ndarray, thresh: float, max_k: int, label: str) -> List[Dict[str, Any]]:
+        boxes_px = map_boxes(raw_b)
+        valid_size = ((boxes_px[:, 2] - boxes_px[:, 0]) >= 8.0) & ((boxes_px[:, 3] - boxes_px[:, 1]) >= 8.0)
         mask = valid_size & (sc >= thresh)
         if not np.any(mask):
             return []
@@ -388,16 +489,19 @@ def decode_detector_outputs(
         results: List[Dict[str, Any]] = []
         for k in keep:
             x1, y1, x2, y2 = [float(v) for v in b_sub[k]]
-            w, h = x2 - x1, y2 - y1
             results.append({
                 "category": label,
                 "score": float(s_sub[k]),
                 "bbox": (x1, y1, x2, y2),
                 "center": (0.5 * (x1 + x2), 0.5 * (y1 + y2)),
-                "size": (w, h),
+                "size": (x2 - x1, y2 - y1),
             })
         return results
 
-    hands = extract_cls(4, hand_thresh, max_hands, "hand")
-    devices = extract_cls(5, device_thresh, max_devices, "device")
+    if is_decoupled:
+        hands = extract_cls(arr[:, 0:4], arr[:, 4], hand_thresh, max_hands, "hand")
+        devices = extract_cls(arr[:, 5:9], arr[:, 9], device_thresh, max_devices, "device")
+    else:
+        hands = extract_cls(arr[:, 0:4], arr[:, 4], hand_thresh, max_hands, "hand")
+        devices = extract_cls(arr[:, 0:4], arr[:, 5], device_thresh, max_devices, "device")
     return hands, devices

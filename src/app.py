@@ -1,17 +1,17 @@
-"""Interactive Gradio web app & Pure-ONNX Inference Engine for YOHO v1.0 — Musculoskeletal Grasp Evaluator.
+"""Interactive Gradio web app & Pure-ONNX Inference Engine for YOHO v2.0 — Musculoskeletal Grasp Evaluator.
 
-100% MediaPipe-Free & Zero-PyTorch Runtime:
-  - Stage 1 (`models/yoho_det.onnx`, ~4.5M anchor-free BiFPN):
-      Detects `0 / 1 / 2` human hands + handheld `device` boxes across wide shots and macro close-ups,
-      rejecting open-world non-hand scenes (food/croissants, cups, laptops, desks, standalone phones).
-  - Stage 2 (`models/yoho_biomech.onnx`, ~10.7M ConvNeXt-Pico 64x64 FPN + 512-bin SimCC):
-      Predicts sub-pixel 21/42-joint 2D skeletons, 3D palm-normalized skeletons, 6-group MyoHand `%MVC`
-      muscle activations, 0-10 musculoskeletal comfort scores, 21-joint load, handedness, and a second
-      independent `hand_presence` verification gate.
-  - Stage 3 (`src/biomechanics.py`, 23-DoF x 39-Muscle MyoHand Static Equilibrium):
-      Couples predicted 3D pose + detected device CoM lever arm + user-configurable `device_mass_g`
-      (default `200 g`) and `com_shift_ratio` to compute Newtonian tipping torque (`N*m`), required
-      anti-slip clamping force (`N`), `%MVC` recruitment across 39 hand/wrist muscles, and calibrated 0-10 scores.
+Self-Contained Pure-ONNX Runtime (Zero PyTorch Required):
+  - Stage 1 (`models/yoho_det.onnx`, 4.58M class-decoupled anchor-free BiFPN, 10-col output):
+      Detects `0 / 1 / 2` human hands + handheld `device` boxes with per-class decoupled regression
+      across wide shots, macro close-ups, and occluded grasps while rejecting open-world non-hand scenes.
+  - Stage 2 (`models/yoho_biomech.onnx`, 10.83M ConvNeXt-Pico 64x64 FPN + 512-bin SimCC + v2.0 heads):
+      Predicts sub-pixel 21/42-joint 2D skeletons, 2D-aligned refined 3D palm-normalized skeletons,
+      6-group MyoHand `%MVC` activations, 5-finger object contact probabilities, 3D gravity viewing pitch,
+      0-10 comfort scores, 21-joint load, handedness, and an independent `hand_presence` verification gate.
+  - Stage 3 (`src/biomechanics.py`, Exact-BPP 23-DoF x 39-Muscle MyoHand Static Equilibrium):
+      Couples predicted 3D pose + detected device CoM lever arm + 5-finger contact weights + 3D viewing pitch
+      + user-configurable `device_mass_g` (default `200 g`) and `com_shift_ratio` to compute Newtonian tipping
+      torque (`N*m`), anti-slip clamping force (`N`), `%MVC` recruitment across 39 hand/wrist muscles, and 0-10 scores.
 """
 
 from __future__ import annotations
@@ -30,9 +30,11 @@ from PIL import Image
 
 from .biomechanics import (
     DEFAULT_DEVICE_MASS_G,
+    DEFAULT_PITCH_DEG,
     MUSCLE_GROUP_LABELS,
     MUSCLE_GROUP_NAMES,
     DeviceMechanicsSpec,
+    ThreeCompartmentFatigueModel,
     assess_discomfort_risk,
     format_rohmert_endurance,
     rohmert_endurance_min,
@@ -66,25 +68,52 @@ IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32).reshape(3, 1, 1
 DEFAULT_BIOMECH_ONNX_REL = Path("models/yoho_biomech.onnx")
 DEFAULT_DET_ONNX_REL = Path("models/yoho_det.onnx")
 
+
+def extract_calibration_features(res: Dict[str, Any]) -> np.ndarray:
+    """Extract the canonical 27-dim calibration feature vector `[scores_final (6), joint_strain (21)]`.
+
+    Shared by both offline `src/calibrate.py` training and online `src/app.py` serving
+    (single-hand and dual-hand) to guarantee zero train-serve feature skew.
+    """
+    if "scores_final" in res and res["scores_final"] is not None:
+        scores_vec = np.asarray(res["scores_final"], dtype=np.float64).reshape(6)
+    elif isinstance(res.get("scores"), dict):
+        sc = res["scores"]
+        scores_vec = np.array(
+            [
+                float(sc.get("overall", 0.0)),
+                float(sc.get("thumb", 0.0)),
+                float(sc.get("finger_posture", 0.0)),
+                float(sc.get("splay_synergy", 0.0)),
+                float(sc.get("grip_arch", 0.0)),
+                float(sc.get("com_balance", 0.0)),
+            ],
+            dtype=np.float64,
+        )
+    else:
+        scores_vec = np.asarray(res["scores_raw"], dtype=np.float64).reshape(6)
+    strain_vec = np.asarray(res["joint_strain"], dtype=np.float64).reshape(21)
+    return np.concatenate([scores_vec, strain_vec], axis=0)
+
 BIOMECH_RELEASE_URLS = (
     "https://huggingface.co/feedseawave/YOHO/resolve/main/yoho_biomech.onnx",
-    "https://github.com/feedseawave/YOHO/releases/download/v1.0.0/yoho_biomech.onnx",
+    "https://github.com/feedseawave/YOHO/releases/download/v2.0.0/yoho_biomech.onnx",
     "https://huggingface.co/feedseawave/YOHO/resolve/main/yoho_biomech.safetensors",
-    "https://github.com/feedseawave/YOHO/releases/download/v1.0.0/yoho_biomech.safetensors",
+    "https://github.com/feedseawave/YOHO/releases/download/v2.0.0/yoho_biomech.safetensors",
 )
 DET_RELEASE_URLS = (
     "https://huggingface.co/feedseawave/YOHO/resolve/main/yoho_det.onnx",
-    "https://github.com/feedseawave/YOHO/releases/download/v1.0.0/yoho_det.onnx",
+    "https://github.com/feedseawave/YOHO/releases/download/v2.0.0/yoho_det.onnx",
     "https://huggingface.co/feedseawave/YOHO/resolve/main/yoho_det.safetensors",
-    "https://github.com/feedseawave/YOHO/releases/download/v1.0.0/yoho_det.safetensors",
+    "https://github.com/feedseawave/YOHO/releases/download/v2.0.0/yoho_det.safetensors",
 )
 
-# Verified SHA-256 digests for official YOHO v1.0.0 release weights.
+# Verified SHA-256 digests for official YOHO v2.0.0 release weights.
 EXPECTED_WEIGHT_SHA256: Dict[str, str] = {
-    "yoho_det.onnx": "27b5ae07ab5c5fdf923bc769cb57b9f55440d06e9d1ef4d5cc711cf0e9183ad2",
-    "yoho_biomech.onnx": "6fdb11fbef430b09b50573bdba99da4ec5359d2479b53590d20378c3c8ebbf80",
-    "yoho_det.safetensors": "5456a5b80de6d4d1190e589f4cb87ed2fe64968140d5f2bda42521eb2aa6f8c8",
-    "yoho_biomech.safetensors": "ea8633585a07a87fd5a8cf61eb0148d627842d6e61d065c08c2c24fa4a75908b",
+    "yoho_det.onnx": "2e63fc82e71db9a0145f4c979b8342a9d8a5f6c2c4c348e5c554b6cba751ac00",
+    "yoho_biomech.onnx": "2aff7a584fb1f7649f8071a48c0edb712ad7bd7aabec31940febf21f58144f32",
+    "yoho_det.safetensors": "f470ed0659fa999e8ce72b5937c29f79ef1ed51c8f901b3c573fb6e1181b4594",
+    "yoho_biomech.safetensors": "4615d114394d3c880f39d14fa7f9bc1a0ed1e6050cfdcb30eb4b8e580db79431",
 }
 
 
@@ -260,11 +289,16 @@ class _YOHOPureOnnxDetector:
                     self.det_size = int(ckpt.get("img_size", DET_IMG_SIZE))
                     state_dict = ckpt["model_state_dict"]
 
+                is_decoupled = (
+                    "reg_preds.0.weight" in state_dict
+                    and int(state_dict["reg_preds.0.weight"].shape[0]) >= 8
+                )
                 model = YOHODetectorNet(
                     backbone_name=backbone,
                     pretrained=False,
                     fpn_dim=fpn_dim,
                     img_size=self.det_size,
+                    class_decoupled=is_decoupled,
                 )
                 model.load_state_dict(state_dict, strict=True)
                 self.torch_model = model.to(self.torch_device).eval()
@@ -343,6 +377,8 @@ def _match_device_mechanics(
     mass_g: float = DEFAULT_DEVICE_MASS_G,
     com_shift_ratio: float = 0.0,
     bilateral_support: float = 0.0,
+    pitch_deg: float = DEFAULT_PITCH_DEG,
+    finger_contact: Optional[Tuple[float, ...]] = None,
 ) -> Optional[Dict[str, Any]]:
     """Match a verified hand to the held device box and compute Newtonian CoM torque & DeviceMechanicsSpec."""
     if not devices:
@@ -388,6 +424,7 @@ def _match_device_mechanics(
         width_r = float(np.clip((dw / max(hand_span, 1.0)) * 0.78, 0.68, 1.38))
         aspect = float(np.clip(dh / dw, 1.25, 2.50))
 
+    fc_tuple = tuple(float(np.clip(v, 0.0, 1.0)) for v in finger_contact) if (finger_contact is not None and len(finger_contact) == 5) else None
     spec = DeviceMechanicsSpec(
         mass_g=mass_g,
         overhang_ratio=float(overhang),
@@ -396,6 +433,8 @@ def _match_device_mechanics(
         aspect_ratio=aspect,
         is_landscape=is_landscape,
         bilateral_support=bilateral_support,
+        pitch_deg=pitch_deg,
+        finger_contact=fc_tuple,
     )
     mech = solve_device_com_mechanics(
         overhang_ratio=spec.overhang_ratio or 0.0,
@@ -405,6 +444,8 @@ def _match_device_mechanics(
         com_shift_ratio=spec.com_shift_ratio,
         aspect_ratio=spec.aspect_ratio,
         bilateral_support=spec.bilateral_support,
+        pitch_deg=spec.pitch_deg,
+        finger_contact=spec.finger_contact,
     )
     # Apply hardware com_shift_ratio visually to displayed CoM crosshair along major device axis
     shift_px_x = (com_shift_ratio * dw) if is_landscape else 0.0
@@ -444,6 +485,7 @@ class GraspErgonomicsPredictor:
         self.device = None
         self.num_scores = 6
         self.is_v1_biomech = False
+        self.has_v2_heads = False
         self.has_presence_head = False
         self.presence_threshold = presence_threshold
 
@@ -457,6 +499,7 @@ class GraspErgonomicsPredictor:
             outs = self.ort_session.get_outputs()
             out_names = [o.name for o in outs]
             self.is_v1_biomech = "muscle_mvc" in out_names and "joints_3d" in out_names
+            self.has_v2_heads = "finger_contact" in out_names and "gravity_pitch" in out_names
             self.has_presence_head = len(outs) >= 4
         else:
             import torch
@@ -484,6 +527,7 @@ class GraspErgonomicsPredictor:
                 backbone_name = ckpt.get("backbone_name", DEFAULT_BACKBONE)
                 state_dict = ckpt["model_state_dict"]
 
+            enable_v2_heads = "head_contact.0.weight" in state_dict
             self.model = GraspErgonomicsNet(
                 backbone_name=backbone_name,
                 pretrained=False,
@@ -491,10 +535,12 @@ class GraspErgonomicsPredictor:
                 num_scores=self.num_scores,
                 spatial_size=spatial_size,
                 simcc_bins=simcc_bins,
+                enable_v2_heads=enable_v2_heads,
             )
             self.model.load_state_dict(state_dict, strict=True)
             self.model.to(self.device).eval()
             self.is_v1_biomech = True
+            self.has_v2_heads = enable_v2_heads
             self.has_presence_head = True
 
         self.calibrator: Optional[Dict[str, Any]] = None
@@ -531,6 +577,12 @@ class GraspErgonomicsPredictor:
             outs = self.ort_session.run(None, {in_name: input_nchw})
             if self.is_v1_biomech:
                 scores, mvc, strain, j2d, j3d, meta = [o[0] for o in outs[:6]]
+                finger_contact = None
+                gravity_pitch_deg = None
+                if self.has_v2_heads and len(outs) >= 8:
+                    finger_contact = np.clip(outs[6][0].astype(np.float32), 0.0, 1.0)
+                    gp = outs[7][0].astype(np.float32)
+                    gravity_pitch_deg = float(np.clip(math.degrees(math.atan2(float(gp[0]), float(gp[1]))), -75.0, 90.0))
                 return {
                     "scores": scores.astype(np.float32),
                     "muscle_mvc": mvc.astype(np.float32),
@@ -539,6 +591,8 @@ class GraspErgonomicsPredictor:
                     "joints_3d": j3d.astype(np.float32),
                     "hand_presence": float(meta[0]),
                     "is_right_prob": float(meta[1]),
+                    "finger_contact": finger_contact,
+                    "gravity_pitch_deg": gravity_pitch_deg,
                 }
             # Legacy v0.4 / v0.3 fallback
             scores, strain, j2d = outs[0][0], outs[1][0], outs[2][0]
@@ -551,6 +605,8 @@ class GraspErgonomicsPredictor:
                 "joints_3d": None,
                 "hand_presence": pres,
                 "is_right_prob": 0.5,
+                "finger_contact": None,
+                "gravity_pitch_deg": None,
             }
 
         import torch
@@ -559,6 +615,12 @@ class GraspErgonomicsPredictor:
         with torch.no_grad():
             out = self.model(torch.from_numpy(input_nchw).to(self.device))
             meta = out["hand_meta"][0].float().cpu().numpy()
+            finger_contact = None
+            gravity_pitch_deg = None
+            if "finger_contact" in out and "gravity_pitch" in out:
+                finger_contact = np.clip(out["finger_contact"][0].float().cpu().numpy(), 0.0, 1.0)
+                gp = out["gravity_pitch"][0].float().cpu().numpy()
+                gravity_pitch_deg = float(np.clip(math.degrees(math.atan2(float(gp[0]), float(gp[1]))), -75.0, 90.0))
             return {
                 "scores": out["scores"][0].float().cpu().numpy(),
                 "muscle_mvc": out["muscle_mvc"][0].float().cpu().numpy(),
@@ -567,6 +629,8 @@ class GraspErgonomicsPredictor:
                 "joints_3d": out["joints_3d"][0].float().cpu().numpy(),
                 "hand_presence": float(meta[0]),
                 "is_right_prob": float(meta[1]),
+                "finger_contact": finger_contact,
+                "gravity_pitch_deg": gravity_pitch_deg,
             }
 
     def _evaluate_hand_candidate(
@@ -581,6 +645,7 @@ class GraspErgonomicsPredictor:
         mode: str,
         visual_weight: float,
         forced_hand_label: Optional[str] = None,
+        device_pitch_deg: Optional[float] = None,
     ) -> Dict[str, Any]:
         crop_rgb, crop_meta = extract_hand_context_crop(
             img_rgb, hand_bbox, out_size=self.img_size, expand=INFERENCE_CROP_EXPAND
@@ -595,12 +660,19 @@ class GraspErgonomicsPredictor:
         strain_vis = pred["joint_strain"]
         j3d = pred["joints_3d"]
         presence = pred["hand_presence"]
+        finger_contact_arr = pred.get("finger_contact")
+        pred_pitch_deg = pred.get("gravity_pitch_deg")
+        eff_pitch_deg = (
+            float(device_pitch_deg)
+            if device_pitch_deg is not None
+            else (float(pred_pitch_deg) if pred_pitch_deg is not None else DEFAULT_PITCH_DEG)
+        )
         anatomical_hand = forced_hand_label or ("right" if pred["is_right_prob"] >= 0.5 else "left")
 
         xs, ys = uv_orig[:, 0], uv_orig[:, 1]
         hand_span = max(float(xs.max() - xs.min()), float(ys.max() - ys.min()), 24.0)
 
-        # Match detected device box -> exact Newtonian torque & DeviceMechanicsSpec
+        # Match detected device box -> exact Newtonian torque & DeviceMechanicsSpec (v2.0 contact & pitch aware!)
         dev_match = _match_device_mechanics(
             uv_orig,
             hand_span=hand_span,
@@ -608,6 +680,8 @@ class GraspErgonomicsPredictor:
             mass_g=device_mass_g,
             com_shift_ratio=com_shift_ratio,
             bilateral_support=bilateral_support,
+            pitch_deg=eff_pitch_deg,
+            finger_contact=tuple(float(v) for v in finger_contact_arr) if finger_contact_arr is not None else None,
         )
 
         # True 23-DoF x 39-Muscle MyoHand Static Equilibrium Solver on predicted 3D skeleton!
@@ -621,16 +695,12 @@ class GraspErgonomicsPredictor:
                         j3d, handedness=anatomical_hand, device_spec=dev_match["spec"]
                     )
                 else:
+                    # Bare hand / no detected device: match training prior (zero external gravity load)
                     ev_myohand = evaluate_hand_ergonomics(
                         j3d,
                         handedness=anatomical_hand,
-                        com_balance=float(scores_vis[5]),
-                        device_spec=DeviceMechanicsSpec(
-                            mass_g=device_mass_g,
-                            overhang_ratio=None,
-                            com_shift_ratio=com_shift_ratio,
-                            bilateral_support=bilateral_support,
-                        ),
+                        com_balance=None,
+                        device_spec=None,
                     )
             else:
                 sanity_note = f" (3D sanity check: {reason})"
@@ -700,17 +770,8 @@ class GraspErgonomicsPredictor:
                 "peak_mvc_pct": round(float(np.max(mvc_final)), 1),
             }
 
-        calibrated_overall = float(scores_final[0])
-        is_calibrated = False
-        if self.calibrator is not None:
-            feat_vec = np.concatenate([scores_vis, strain_vis], axis=0)
-            coef = np.asarray(self.calibrator["coef"], dtype=np.float64)
-            if len(coef) == len(feat_vec):
-                calibrated_overall = float(np.clip(np.dot(feat_vec, coef) + float(self.calibrator["intercept"]), 0.0, 10.0))
-                is_calibrated = True
-
         scores_dict = {
-            "overall": round(calibrated_overall, 1),
+            "overall": round(float(scores_final[0]), 1),
             "thumb": round(float(scores_final[1]), 1),
             "finger_posture": round(float(scores_final[2]), 1),
             "splay_synergy": round(float(scores_final[3]), 1),
@@ -729,6 +790,14 @@ class GraspErgonomicsPredictor:
             int(round(hand_bbox[2])),
             int(round(hand_bbox[3])),
         )
+        fc_dict = (
+            {
+                name: round(float(finger_contact_arr[i]), 3)
+                for i, name in enumerate(("thumb", "index", "middle", "ring", "pinky"))
+            }
+            if finger_contact_arr is not None
+            else None
+        )
         return {
             "box": ibx,
             "det_score": round(float(det_score), 3),
@@ -736,10 +805,14 @@ class GraspErgonomicsPredictor:
             "is_right_prob": round(float(pred["is_right_prob"]), 3),
             "scores": scores_dict,
             "scores_raw": scores_vis,
+            "scores_final": scores_final.astype(np.float32),
             "scores_geo": ev_myohand.as_score_vector() if ev_myohand is not None else None,
             "muscle_mvc": mvc_dict,
             "muscle_mvc_raw": mvc_final,
             "mechanics": mechanics,
+            "finger_contact": fc_dict,
+            "predicted_pitch_deg": round(float(pred_pitch_deg), 1) if pred_pitch_deg is not None else None,
+            "effective_pitch_deg": round(float(eff_pitch_deg), 1),
             "joint_strain": strain_final,
             "joints_2d_orig": uv_orig,
             "joints_3d": j3d,
@@ -747,7 +820,7 @@ class GraspErgonomicsPredictor:
             "dev_match": dev_match,
             "used_mode": used_mode,
             "disagreement": round(disagreement, 2),
-            "is_calibrated": is_calibrated,
+            "is_calibrated": False,
             "top3_strain_joints": top3_joints,
             "sanity_note": sanity_note,
         }
@@ -762,8 +835,9 @@ class GraspErgonomicsPredictor:
         dual_hand: bool = True,
         device_mass_g: float = DEFAULT_DEVICE_MASS_G,
         com_shift_ratio: float = 0.0,
+        device_pitch_deg: Optional[float] = None,
     ) -> Dict[str, Any]:
-        """Evaluate 0, 1, or 2 hands via the 100% MediaPipe-free Pure-ONNX + MyoHand 39-Muscle pipeline."""
+        """Evaluate 0, 1, or 2 hands via the Pure-ONNX + MyoHand 39-Muscle pipeline."""
         t0 = time.perf_counter()
         img_rgb = np.array(image.convert("RGB"))
         if force_flip:
@@ -795,6 +869,7 @@ class GraspErgonomicsPredictor:
                 bilateral_support=bilat,
                 mode=mode,
                 visual_weight=visual_weight,
+                device_pitch_deg=device_pitch_deg,
             )
             if cand["hand_presence"] >= self.presence_threshold and (dh["score"] * cand["hand_presence"]) >= 0.20:
                 verified_hands.append(cand)
@@ -827,7 +902,7 @@ class GraspErgonomicsPredictor:
             else:
                 status_notes.append(
                     f"Single-hand ({vh['anatomical_hand']}, det={vh['det_score']:.2f}, pres={vh['hand_presence']:.2f}) | "
-                    f"MyoHand 39-muscle solver ({device_mass_g:.0f}g)"
+                    f"no handheld device detected (bare-hand posture only)"
                 )
             if vh["sanity_note"]:
                 status_notes.append(vh["sanity_note"].strip())
@@ -918,6 +993,8 @@ class GraspErgonomicsPredictor:
                             com_shift_ratio=sp.com_shift_ratio,
                             aspect_ratio=sp.aspect_ratio,
                             bilateral_support=sp.bilateral_support,
+                            pitch_deg=sp.pitch_deg,
+                            finger_contact=sp.finger_contact,
                         )
                         ref_m = dm_i["mechanics"]
                         posture_p = max(0.0, float(h_item["mechanics"]["peak_mvc_pct"]) - 0.85 * float(ref_m["device_peak_mvc_pct"]))
@@ -949,13 +1026,14 @@ class GraspErgonomicsPredictor:
                 group_mvc=list(hr["muscle_mvc"].values()),
             )
             mass_thresh = _sweep_thresholds_for_hands(verified_hands)
-            return {
+            out_single = {
                 "valid_grasp": True,
                 "num_hands": 1,
                 "skeleton_visible": skeleton_visible,
                 "hand_presence": hr["hand_presence"],
-                "scores": hr["scores"],
+                "scores": dict(hr["scores"]),
                 "scores_raw": hr["scores_raw"],
+                "scores_final": hr["scores_final"],
                 "scores_geo": hr["scores_geo"],
                 "muscle_mvc": hr["muscle_mvc"],
                 "mechanics": hr["mechanics"],
@@ -968,10 +1046,18 @@ class GraspErgonomicsPredictor:
                 "detect_status": " | ".join(status_notes),
                 "used_mode": hr["used_mode"],
                 "disagreement": hr["disagreement"],
-                "is_calibrated": hr["is_calibrated"],
+                "is_calibrated": False,
                 "top3_strain_joints": hr["top3_strain_joints"],
                 "elapsed_ms": elapsed_ms,
             }
+            if self.calibrator is not None:
+                feat_vec = extract_calibration_features(out_single)
+                coef = np.asarray(self.calibrator["coef"], dtype=np.float64)
+                if len(coef) == len(feat_vec):
+                    cal_val = float(np.clip(np.dot(feat_vec, coef) + float(self.calibrator["intercept"]), 0.0, 10.0))
+                    out_single["scores"]["overall"] = round(cal_val, 1)
+                    out_single["is_calibrated"] = True
+            return out_single
 
         # Dual-hand combined summary
         palm_centers = [
@@ -980,8 +1066,17 @@ class GraspErgonomicsPredictor:
         ]
         merged_scores = combine_dual_hand_ergonomics([hr["scores"] for hr in verified_hands], palm_centers)
         merged_raw = np.mean([hr["scores_raw"] for hr in verified_hands], axis=0)
-        merged_raw[5] = merged_scores["com_balance"]
-        merged_raw[0] = merged_scores["overall"]
+        merged_final = np.array(
+            [
+                merged_scores["overall"],
+                merged_scores["thumb"],
+                merged_scores["finger_posture"],
+                merged_scores["splay_synergy"],
+                merged_scores["grip_arch"],
+                merged_scores["com_balance"],
+            ],
+            dtype=np.float32,
+        )
 
         merged_mvc = {
             k: round(max(verified_hands[0]["muscle_mvc"][k], verified_hands[1]["muscle_mvc"][k]), 1)
@@ -1011,13 +1106,14 @@ class GraspErgonomicsPredictor:
                 all_joint_strains.append((f"{prefix}{JOINT_NAMES[j_idx]}", round(float(hr["joint_strain"][j_idx]), 2)))
         all_joint_strains.sort(key=lambda x: x[1], reverse=True)
 
-        return {
+        out_dual = {
             "valid_grasp": True,
             "num_hands": 2,
             "skeleton_visible": True,
             "hand_presence": round(float(min(hr["hand_presence"] for hr in verified_hands)), 3),
-            "scores": merged_scores,
+            "scores": dict(merged_scores),
             "scores_raw": merged_raw,
+            "scores_final": merged_final,
             "scores_geo": None,
             "muscle_mvc": merged_mvc,
             "mechanics": merged_mech,
@@ -1030,10 +1126,18 @@ class GraspErgonomicsPredictor:
             "detect_status": " | ".join(status_notes),
             "used_mode": f"dual_hand ({verified_hands[0]['used_mode']})",
             "disagreement": max(hr["disagreement"] for hr in verified_hands),
-            "is_calibrated": any(hr["is_calibrated"] for hr in verified_hands),
+            "is_calibrated": False,
             "top3_strain_joints": all_joint_strains[:3],
             "elapsed_ms": elapsed_ms,
         }
+        if self.calibrator is not None:
+            feat_vec = extract_calibration_features(out_dual)
+            coef = np.asarray(self.calibrator["coef"], dtype=np.float64)
+            if len(coef) == len(feat_vec):
+                cal_val = float(np.clip(np.dot(feat_vec, coef) + float(self.calibrator["intercept"]), 0.0, 10.0))
+                out_dual["scores"]["overall"] = round(cal_val, 1)
+                out_dual["is_calibrated"] = True
+        return out_dual
 
     @staticmethod
     def render_device_com(img_rgb: np.ndarray, com_overlay: Dict[str, Any]) -> np.ndarray:
@@ -1127,6 +1231,7 @@ def build_gradio_demo(predictor: GraspErgonomicsPredictor) -> Any:
         image: Optional[Image.Image],
         device_mass_g: float,
         com_shift_ratio: float,
+        device_pitch_deg: float,
         dual_hand: bool,
         force_flip: bool,
         mode: str,
@@ -1143,6 +1248,7 @@ def build_gradio_demo(predictor: GraspErgonomicsPredictor) -> Any:
             dual_hand=dual_hand,
             device_mass_g=device_mass_g,
             com_shift_ratio=com_shift_ratio,
+            device_pitch_deg=device_pitch_deg,
         )
         if not res["valid_grasp"]:
             refusal_md = (
@@ -1198,7 +1304,7 @@ def build_gradio_demo(predictor: GraspErgonomicsPredictor) -> Any:
         gr.Markdown(
             """
             # YOHO (You Only Hold Once) v1.0 — Pure-ONNX Musculoskeletal Grasp Mechanics
-            **Zero MediaPipe · Zero TFLite · Zero PyTorch required at runtime.** Solves **23-DoF × 39-Muscle MyoHand static equilibrium** (`%MVC`), Newtonian overturning torque (`N·m`), Rohmert endurance, and exact device mass discomfort thresholds (`g`) from a single photo.
+            **100% Pure-ONNX Runtime · Zero PyTorch required.** Solves **23-DoF × 39-Muscle MyoHand static equilibrium** (`%MVC`), Newtonian overturning torque (`N·m`), Rohmert endurance, and exact device mass discomfort thresholds (`g`) from a single photo.
             """
         )
         with gr.Row():
@@ -1207,6 +1313,7 @@ def build_gradio_demo(predictor: GraspErgonomicsPredictor) -> Any:
                 with gr.Row():
                     in_mass = gr.Slider(60, 650, value=200, step=5, label="Device Mass (g) — drag to test discomfort onset")
                     in_shift = gr.Slider(-0.22, 0.22, value=0.0, step=0.01, label="Hardware CoM Shift (-Bottom / +Top)")
+                in_pitch = gr.Slider(-75, 90, value=55, step=5, label="3D Gravity Pitch (deg: +15 Flat / +55 Seated / +90 Upright / -65 Lying Overhead)")
                 in_mode = gr.Radio(choices=MODE_CHOICES, value="ensemble", label="Solver Mode")
                 in_weight = gr.Slider(0.0, 1.0, value=0.55, step=0.05, label="Neural SimCC Weight")
                 with gr.Row():
@@ -1221,7 +1328,7 @@ def build_gradio_demo(predictor: GraspErgonomicsPredictor) -> Any:
 
         btn_eval.click(
             fn=run_single,
-            inputs=[in_img, in_mass, in_shift, chk_dual, chk_flip, in_mode, in_weight],
+            inputs=[in_img, in_mass, in_shift, in_pitch, chk_dual, chk_flip, in_mode, in_weight],
             outputs=[out_img, out_md, out_mvc, out_mech],
         )
     return demo

@@ -11,6 +11,15 @@ export const ANTHROPOMETRIC_PALM_LEN_M = 0.085;
 export const SKIN_DEVICE_FRICTION_MU = 0.65;
 export const GRIP_SAFETY_FACTOR = 1.22;
 export const DEFAULT_DEVICE_MASS_G = 200.0;
+export const DEFAULT_PITCH_DEG = 55.0; // +90 upright, +55 seated, +15 flat desk, -65 supine overhead
+
+// Hand/grip Three-Compartment Controller (3CC-r) dynamic muscle fatigue parameters
+// (Xia & Frey-Law 2008; Frey-Law et al. 2012; Looft et al. 2018 hand/grip rest multiplier r=30)
+export const FATIGUE_3CC_F = 0.0146;
+export const FATIGUE_3CC_R = 0.0022;
+export const FATIGUE_3CC_REST_MULT = 30.0;
+export const FATIGUE_3CC_LD = 10.0;
+export const FATIGUE_3CC_LR = 10.0;
 
 export const MYOHAND_FMAX_N = [337.3, 252.2, 192.9, 407.9, 479.8, 101.0, 557.2, 284.7, 75.3, 171.2, 258.8, 162.5, 236.8, 172.9, 212.4, 197.3, 139.4, 109.2, 94.4, 48.8, 72.4, 47.3, 88.3, 46.0, 201.0, 116.7, 180.0, 61.2, 61.2, 61.2, 61.2, 98.0, 98.0, 97.0, 76.9, 76.9, 59.9, 47.9, 47.9];
 export const MYOHAND_LENGTH_RANGE_M = [[0.313191, 0.341072], [0.26997, 0.301495], [0.279041, 0.306754], [0.295866, 0.331494], [0.293357, 0.332707], [0.311593, 0.362396], [0.147243, 0.170204], [0.022079, 0.037167], [0.354916, 0.423992], [0.422088, 0.480218], [0.328489, 0.390589], [0.330149, 0.392331], [0.387224, 0.450745], [0.348164, 0.417976], [0.336078, 0.398672], [0.336953, 0.40261], [0.381709, 0.426592], [0.391706, 0.456154], [0.399791, 0.456735], [0.395914, 0.455475], [0.37707, 0.417549], [0.245809, 0.291046], [0.253147, 0.327478], [0.146292, 0.199276], [0.22287, 0.27967], [0.204756, 0.228384], [0.031426, 0.051871], [0.031409, 0.042363], [0.089859, 0.099807], [0.091326, 0.105141], [0.035837, 0.050972], [0.08276, 0.098832], [0.085343, 0.099726], [0.043557, 0.058459], [0.07979, 0.090959], [0.081992, 0.096903], [0.042513, 0.046266], [0.097014, 0.100417], [0.091023, 0.097684]];
@@ -54,9 +63,42 @@ function mvcToDiscomfort(mvcPct, effortless = 5.5, span = 34.0, power = 1.35) {
   return clamp(Math.pow((mvcPct - effortless) / Math.max(span, 1e-6), power), 0, 1);
 }
 
+function solveSpdCholesky(H, rhs, indices) {
+  const k = indices.length;
+  const x = new Float64Array(k);
+  if (k === 0) return x;
+  const M = 39;
+  const L = new Float64Array(k * k);
+  for (let i = 0; i < k; i++) {
+    const ri = indices[i] * M;
+    for (let j = 0; j <= i; j++) {
+      let sum = H[ri + indices[j]];
+      for (let p = 0; p < j; p++) sum -= L[i * k + p] * L[j * k + p];
+      if (i === j) {
+        if (sum <= 1e-12) return null;
+        L[i * k + j] = Math.sqrt(sum);
+      } else {
+        L[i * k + j] = sum / L[j * k + j];
+      }
+    }
+  }
+  const z = new Float64Array(k);
+  for (let i = 0; i < k; i++) {
+    let sum = rhs[i];
+    for (let p = 0; p < i; p++) sum -= L[i * k + p] * z[p];
+    z[i] = sum / L[i * k + i];
+  }
+  for (let i = k - 1; i >= 0; i--) {
+    let sum = z[i];
+    for (let p = i + 1; p < k; p++) sum -= L[p * k + i] * x[p];
+    x[i] = sum / L[i * k + i];
+  }
+  return x;
+}
+
 export function solveBoundedMuscleQp(G, tauReq, gamma = 180.0, nIters = 24) {
   const M = 39;
-  const D = 23;
+  const D = G.length;
   let maxTau = 0;
   for (let j = 0; j < D; j++) maxTau = Math.max(maxTau, Math.abs(tauReq[j]));
   const a = new Float64Array(M);
@@ -64,78 +106,171 @@ export function solveBoundedMuscleQp(G, tauReq, gamma = 180.0, nIters = 24) {
 
   const H = new Float64Array(M * M);
   const rhs = new Float64Array(M);
-  let maxRowSum = 0;
-
   for (let i = 0; i < M; i++) {
-    let rSum = 0;
     let bVal = 0;
     for (let d = 0; d < D; d++) bVal += G[d][i] * tauReq[d];
     rhs[i] = gamma * bVal;
-
     for (let k = 0; k < M; k++) {
       let dot = 0;
       for (let d = 0; d < D; d++) dot += G[d][i] * G[d][k];
-      let hVal = gamma * dot + (i === k ? FATIGUE_WEIGHTS[i] : 0.0);
-      H[i * M + k] = hVal;
-      rSum += Math.abs(hVal);
+      H[i * M + k] = gamma * dot + (i === k ? FATIGUE_WEIGHTS[i] : 0.0);
     }
-    if (rSum > maxRowSum) maxRowSum = rSum;
   }
 
-  const step = 1.0 / (maxRowSum + 1e-6);
-  // Diagonal warm start
-  const y = new Float64Array(M);
-  for (let i = 0; i < M; i++) {
-    a[i] = clamp(rhs[i] / Math.max(H[i * M + i], 1e-6), 0, 1);
-    y[i] = a[i];
+  // Exact Active-Set Block Principal Pivoting (1-to-1 parity with Python src/biomechanics.py)
+  const allIdx = new Int32Array(M);
+  for (let i = 0; i < M; i++) allIdx[i] = i;
+  const x0 = solveSpdCholesky(H, rhs, allIdx);
+  const state = new Int8Array(M); // 0 = free, -1 = lower (0), +1 = upper (1)
+  if (x0) {
+    for (let i = 0; i < M; i++) {
+      if (x0[i] <= 0.0) state[i] = -1;
+      else if (x0[i] >= 1.0) state[i] = 1;
+    }
   }
 
-  let t = 1.0;
+  const maxPivots = Math.max(nIters, 16);
+  const seen = new Set();
   const grad = new Float64Array(M);
-  for (let it = 0; it < nIters; it++) {
+  for (let piv = 0; piv < maxPivots; piv++) {
+    let key = "";
+    for (let i = 0; i < M; i++) key += state[i] + 1;
+    if (seen.has(key)) break;
+    seen.add(key);
+
+    a.fill(0.0);
+    const freeIdx = [];
+    const upperIdx = [];
+    for (let i = 0; i < M; i++) {
+      if (state[i] === 1) {
+        a[i] = 1.0;
+        upperIdx.push(i);
+      } else if (state[i] === 0) {
+        freeIdx.push(i);
+      }
+    }
+    if (freeIdx.length > 0) {
+      const rhsF = new Float64Array(freeIdx.length);
+      for (let fi = 0; fi < freeIdx.length; fi++) {
+        const row = freeIdx[fi];
+        let v = rhs[row];
+        const rowOff = row * M;
+        for (let ui = 0; ui < upperIdx.length; ui++) v -= H[rowOff + upperIdx[ui]];
+        rhsF[fi] = v;
+      }
+      const xF = solveSpdCholesky(H, rhsF, freeIdx);
+      if (!xF) break;
+      for (let fi = 0; fi < freeIdx.length; fi++) a[freeIdx[fi]] = xF[fi];
+    }
+
+    let changed = false;
     for (let i = 0; i < M; i++) {
       let s = -rhs[i];
       const rowOff = i * M;
-      for (let k = 0; k < M; k++) s += H[rowOff + k] * y[k];
+      for (let k = 0; k < M; k++) s += H[rowOff + k] * a[k];
       grad[i] = s;
     }
-    const tNext = 0.5 * (1.0 + Math.sqrt(1.0 + 4.0 * t * t));
-    const mom = (t - 1.0) / tNext;
     for (let i = 0; i < M; i++) {
-      const aNext = clamp(y[i] - step * grad[i], 0, 1);
-      y[i] = aNext + mom * (aNext - a[i]);
-      a[i] = aNext;
+      let ns = state[i];
+      if (state[i] === 0) {
+        if (a[i] < -1e-12) ns = -1;
+        else if (a[i] > 1.0 + 1e-12) ns = 1;
+      } else if (state[i] === -1 && grad[i] < -1e-12) {
+        ns = 0;
+      } else if (state[i] === 1 && grad[i] > 1e-12) {
+        ns = 0;
+      }
+      if (ns !== state[i]) {
+        state[i] = ns;
+        changed = true;
+      }
     }
-    t = tNext;
+    if (!changed) {
+      for (let i = 0; i < M; i++) a[i] = clamp(a[i], 0.0, 1.0);
+      return a;
+    }
+  }
+
+  // Monotone Projected Gauss-Seidel fallback safeguard
+  for (let i = 0; i < M; i++) a[i] = clamp(a[i], 0.0, 1.0);
+  const r = new Float64Array(M);
+  for (let i = 0; i < M; i++) {
+    let s = -rhs[i];
+    const rowOff = i * M;
+    for (let k = 0; k < M; k++) s += H[rowOff + k] * a[k];
+    r[i] = s;
+  }
+  for (let it = 0; it < 80; it++) {
+    let maxD = 0.0;
+    for (let i = 0; i < M; i++) {
+      const aNew = clamp(a[i] - r[i] / H[i * M + i], 0.0, 1.0);
+      const delta = aNew - a[i];
+      if (delta !== 0.0) {
+        a[i] = aNew;
+        for (let k = 0; k < M; k++) r[k] += H[k * M + i] * delta;
+        if (Math.abs(delta) > maxD) maxD = Math.abs(delta);
+      }
+    }
+    if (maxD < 1e-9) break;
   }
   return a;
 }
 
-function buildDeviceJointTorques(weightEffN, tippingTorqueNm, antiSlipN, antiTipN, isLandscape, effOffset) {
-  const tau = new Float64Array(23);
-  tau[1] = -(tippingTorqueNm * (isLandscape ? 1.20 : 1.00) + 0.008 * weightEffN);
-  tau[2] = -(0.60 * tippingTorqueNm + 0.014 * weightEffN);
+function buildDeviceJointTorques(weightEffN, tippingTorqueNm, antiSlipN, antiTipN, isLandscape, effOffset, pitchDeg = DEFAULT_PITCH_DEG, fingerContact = null) {
+  const pitchClamped = clamp(pitchDeg, -85.0, 90.0);
+  const alpha = (pitchClamped * Math.PI) / 180.0;
+  const sinA = Math.abs(Math.sin(alpha));
+  const cosA = Math.cos(alpha);
+  const flatW = pitchClamped >= 0.0 ? Math.max(0.0, cosA) : 0.0;
+  const supineW = pitchClamped < 0.0 ? Math.abs(cosA) : 0.0;
 
-  const slipW = [0.25, 0.28, 0.25, 0.22];
-  const tipW = isLandscape ? [0.34, 0.16, 0.22, 0.28] : [0.26, 0.14, 0.24, 0.36];
+  const devScale = 0.78 + 0.27 * sinA;
+  const flexScale = 0.76 + 0.42 * flatW + 0.65 * supineW;
+
+  const tau = new Float64Array(23);
+  tau[1] = -(tippingTorqueNm * (isLandscape ? 1.20 : 1.00) * devScale + 0.008 * weightEffN * devScale);
+  tau[2] = -(0.60 * tippingTorqueNm * flexScale + 0.014 * weightEffN * flexScale);
+
+  let slipW = [0.25, 0.28, 0.25, 0.22];
+  let tipW = isLandscape ? [0.34, 0.16, 0.22, 0.28] : [0.26, 0.14, 0.24, 0.36];
+  let thumbContactGain = 1.0;
+  let pinkyShelfContactGain = 1.0;
+  if (fingerContact && fingerContact.length === 5) {
+    const c = [0, 1, 2, 3, 4].map((i) => clamp(Number(fingerContact[i]) || 0.0, 0.0, 1.0));
+    const mf = [0, 1, 2, 3].map((i) => 0.35 + 0.65 * c[i + 1]);
+    let sSlip = 0.0;
+    let sTip = 0.0;
+    for (let i = 0; i < 4; i++) {
+      sSlip += slipW[i] * mf[i];
+      sTip += tipW[i] * mf[i];
+    }
+    if (sSlip > 1e-8) slipW = slipW.map((w, i) => (w * mf[i]) / sSlip);
+    if (sTip > 1e-8) tipW = tipW.map((w, i) => (w * mf[i]) / sTip);
+    thumbContactGain = 0.55 + 0.55 * c[0];
+    pinkyShelfContactGain = 0.45 + 0.65 * c[4];
+  }
+
+  const flatCantileverNm = !isLandscape ? tippingTorqueNm * 0.42 * Math.max(0.0, flatW - 0.57) : 0.0;
   for (let d = 0; d < 4; d++) {
     const base = 7 + 4 * d;
     const fd = antiSlipN * slipW[d] + antiTipN * tipW[d];
-    tau[base] = fd * 0.025;
+    tau[base] = fd * 0.025 + flatCantileverNm * slipW[d];
     tau[base + 2] = fd * 0.016;
     tau[base + 3] = fd * 0.009;
   }
-  tau[8] += antiTipN * 0.018;
-  tau[20] -= antiTipN * (isLandscape ? 0.018 : 0.022);
+  tau[8] += antiTipN * 0.018 + supineW * antiSlipN * 0.016;
+  tau[20] -= antiTipN * (isLandscape ? 0.018 : 0.022) + supineW * antiSlipN * 0.014;
   if (!isLandscape && effOffset > 0.10) {
-    const shelfNm = tippingTorqueNm * 0.55;
+    const shelfScale = clamp((pitchClamped >= 0.0 ? sinA : 0.35 * sinA) / 0.81915, 0.25, 1.15);
+    const shelfNm = tippingTorqueNm * 0.55 * shelfScale * pinkyShelfContactGain;
     tau[19] += shelfNm;
     tau[20] -= 0.52 * shelfNm;
   }
-  const thumbF = 0.55 * antiSlipN + 0.72 * antiTipN;
-  tau[3] = -thumbF * 0.022;
-  tau[5] = -thumbF * 0.017;
-  tau[6] = -thumbF * 0.013;
+  const thumbF = ((0.55 + 0.75 * supineW) * antiSlipN + (0.72 + 0.35 * supineW) * antiTipN) * thumbContactGain;
+  tau[3] = -(thumbF * 0.022 + supineW * antiSlipN * 0.024);
+  tau[4] = supineW * antiSlipN * 0.022;
+  tau[5] = -(thumbF * 0.017 + supineW * antiSlipN * 0.022);
+  tau[6] = -(thumbF * 0.013 + supineW * antiSlipN * 0.016);
   return tau;
 }
 
@@ -151,9 +286,15 @@ export function solveDeviceComMechanics({
   comShiftRatio = 0.0,
   aspectRatio = 2.05,
   bilateralSupport = 0.0,
+  pitchDeg = DEFAULT_PITCH_DEG,
+  fingerContact = null,
 }) {
   const massKg = Math.max(massG, 10.0) / 1000.0;
   const bilat = clamp(bilateralSupport, 0, 1);
+  const pitchClamped = clamp(pitchDeg, -85.0, 90.0);
+  const alpha = (pitchClamped * Math.PI) / 180.0;
+  const sinA = Math.abs(Math.sin(alpha));
+  const cosA = Math.cos(alpha);
   const weightEffN = massKg * GRAVITY_M_S2 * (1.0 - 0.50 * bilat);
 
   const devWidthM = clamp(widthRatio, 0.35, 2.20) * ANTHROPOMETRIC_PALM_LEN_M;
@@ -167,9 +308,10 @@ export function solveDeviceComMechanics({
     activeLeverM = Math.max(0, rawM - deadM) + 0.25 * Math.min(rawM, deadM);
     orientFactor = 1.22;
   } else {
+    const pitchProj = Math.sqrt(cosA * cosA + Math.pow(0.75 * sinA, 2));
     const asym = effOffset >= 0 ? effOffset : 0.80 * Math.abs(effOffset);
-    const rawM = asym * devLengthM * 0.84;
-    const deadM = 0.065 * devLengthM * 0.84;
+    const rawM = asym * devLengthM * pitchProj;
+    const deadM = 0.065 * devLengthM * pitchProj;
     activeLeverM = Math.max(0, rawM - deadM) + 0.16 * Math.min(rawM, deadM);
     orientFactor = 1.0;
   }
@@ -177,11 +319,18 @@ export function solveDeviceComMechanics({
   const leverEffM = activeLeverM * (1.0 - 0.80 * bilat);
   const tippingTorqueNm = weightEffN * leverEffM * orientFactor;
   const coupleSpanM = Math.max(0.42 * devWidthM, 0.028);
-  const antiSlipN = (GRIP_SAFETY_FACTOR * weightEffN) / (2.0 * SKIN_DEVICE_FRICTION_MU);
+  let antiSlipN;
+  if (pitchClamped >= 0.0) {
+    antiSlipN = (GRIP_SAFETY_FACTOR * weightEffN * (sinA + 0.315 * cosA)) / (2.0 * SKIN_DEVICE_FRICTION_MU);
+  } else {
+    antiSlipN =
+      (GRIP_SAFETY_FACTOR * weightEffN * sinA) / (2.0 * SKIN_DEVICE_FRICTION_MU) +
+      GRIP_SAFETY_FACTOR * weightEffN * Math.abs(cosA) * 1.35;
+  }
   const antiTipN = tippingTorqueNm / coupleSpanM;
   const gripForceN = antiSlipN + antiTipN;
 
-  const tauDev = buildDeviceJointTorques(weightEffN, tippingTorqueNm, antiSlipN, antiTipN, isLandscape, effOffset);
+  const tauDev = buildDeviceJointTorques(weightEffN, tippingTorqueNm, antiSlipN, antiTipN, isLandscape, effOffset, pitchClamped, fingerContact);
   const aDev = solveBoundedMuscleQp(G_NEUTRAL, tauDev);
 
   const groupMvc = MUSCLE_GROUP_META.map((g) => {
@@ -194,8 +343,17 @@ export function solveDeviceComMechanics({
     return 0.72 * mx + 0.28 * Math.sqrt(sq / g.indices.length);
   });
 
-  let peakDevMvc = 0;
-  for (let u = 0; u < 39; u++) peakDevMvc = Math.max(peakDevMvc, 100.0 * aDev[u]);
+  const maxOf = (idxs) => {
+    let m = 0;
+    for (const i of idxs) m = Math.max(m, 100.0 * aDev[i]);
+    return m;
+  };
+  const wristMvc = maxOf([0, 1, 2, 3, 4, 5, 6, 7]);
+  const flexMvc = maxOf([8, 9, 10, 11, 12, 13, 14, 15]);
+  const fdiMvc = maxOf([27, 28, 29, 30, 31, 32]);
+  const thumbMvc = maxOf([26, 25, 23, 24, 22]);
+  const pinkyMvc = maxOf([38, 37, 36, 8, 20]);
+  const peakDevMvc = Math.max(wristMvc, flexMvc, fdiMvc, 0.92 * thumbMvc, 0.96 * pinkyMvc);
 
   const pTorque = zoneExcess(tippingTorqueNm, 0.0, 0.014, 0.02, 0.052, 1.50)[1];
   const pMvc = mvcToDiscomfort(peakDevMvc, 7.0, 10.5, 1.45);
@@ -212,20 +370,32 @@ export function solveDeviceComMechanics({
   };
 }
 
-export function solveVisualFallbackMechanics(visComScore, massG = DEFAULT_DEVICE_MASS_G, bilateralSupport = 0.0) {
+export function solveVisualFallbackMechanics(visComScore, massG = DEFAULT_DEVICE_MASS_G, bilateralSupport = 0.0, pitchDeg = DEFAULT_PITCH_DEG) {
   const torqueStrain = clamp(1.0 - clamp(visComScore, 0, 10) / 10.0, 0, 1);
   const massScale = Math.max(massG, 10.0) / DEFAULT_DEVICE_MASS_G;
   const bilat = clamp(bilateralSupport, 0, 1);
+  const pitchClamped = clamp(pitchDeg, -85.0, 90.0);
+  const alpha = (pitchClamped * Math.PI) / 180.0;
+  const sinA = Math.abs(Math.sin(alpha));
+  const cosA = Math.cos(alpha);
+  const pitchProjRel = Math.sqrt(cosA * cosA + Math.pow(0.75 * sinA, 2)) / 0.8405;
   const weightEffN = (DEFAULT_DEVICE_MASS_G * massScale / 1000.0) * GRAVITY_M_S2 * (1.0 - 0.50 * bilat);
 
-  let tippingTorqueNm = (0.014 + 0.052 * Math.pow(torqueStrain, 1.0 / 1.50)) * massScale * (1.0 - 0.80 * bilat);
-  if (torqueStrain < 0.03) tippingTorqueNm = 0.008 * massScale * (1.0 - 0.80 * bilat);
+  let tippingTorqueNm = (0.014 + 0.052 * Math.pow(torqueStrain, 1.0 / 1.50)) * massScale * pitchProjRel * (1.0 - 0.80 * bilat);
+  if (torqueStrain < 0.03) tippingTorqueNm = 0.008 * massScale * pitchProjRel * (1.0 - 0.80 * bilat);
   const leverArmMm = (tippingTorqueNm / Math.max(weightEffN, 1e-4)) * 1000.0;
-  const antiSlipN = (GRIP_SAFETY_FACTOR * weightEffN) / (2.0 * SKIN_DEVICE_FRICTION_MU);
+  let antiSlipN;
+  if (pitchClamped >= 0.0) {
+    antiSlipN = (GRIP_SAFETY_FACTOR * weightEffN * (sinA + 0.315 * cosA)) / (2.0 * SKIN_DEVICE_FRICTION_MU);
+  } else {
+    antiSlipN =
+      (GRIP_SAFETY_FACTOR * weightEffN * sinA) / (2.0 * SKIN_DEVICE_FRICTION_MU) +
+      GRIP_SAFETY_FACTOR * weightEffN * Math.abs(cosA) * 1.35;
+  }
   const antiTipN = tippingTorqueNm / 0.034;
   const gripForceN = antiSlipN + antiTipN;
 
-  const tauDev = buildDeviceJointTorques(weightEffN, tippingTorqueNm, antiSlipN, antiTipN, false, torqueStrain > 0.22 ? 0.25 : 0.06);
+  const tauDev = buildDeviceJointTorques(weightEffN, tippingTorqueNm, antiSlipN, antiTipN, false, torqueStrain > 0.22 ? 0.25 : 0.06, pitchClamped);
   const aDev = solveBoundedMuscleQp(G_NEUTRAL, tauDev);
   const groupMvc = MUSCLE_GROUP_META.map((g) => {
     let mx = 0, sq = 0;
@@ -236,11 +406,20 @@ export function solveVisualFallbackMechanics(visComScore, massG = DEFAULT_DEVICE
     }
     return 0.72 * mx + 0.28 * Math.sqrt(sq / g.indices.length);
   });
-  let peakDevMvc = 0;
-  for (let u = 0; u < 39; u++) peakDevMvc = Math.max(peakDevMvc, 100.0 * aDev[u]);
+  const maxOf = (idxs) => {
+    let m = 0;
+    for (const i of idxs) m = Math.max(m, 100.0 * aDev[i]);
+    return m;
+  };
+  const wristMvc = maxOf([0, 1, 2, 3, 4, 5, 6, 7]);
+  const flexMvc = maxOf([8, 9, 10, 11, 12, 13, 14, 15]);
+  const fdiMvc = maxOf([27, 28, 29, 30, 31, 32]);
+  const thumbMvc = maxOf([26, 25, 23, 24, 22]);
+  const pinkyMvc = maxOf([38, 37, 36, 8, 20]);
+  const peakDevMvc = Math.max(wristMvc, flexMvc, fdiMvc, 0.92 * thumbMvc, 0.96 * pinkyMvc);
 
   let effCom = visComScore;
-  if (Math.abs(massScale - 1.0) > 1e-3 || bilat > 1e-3) {
+  if (Math.abs(massScale - 1.0) > 1e-3 || bilat > 1e-3 || Math.abs(pitchClamped - DEFAULT_PITCH_DEG) > 0.5) {
     const pT = zoneExcess(tippingTorqueNm, 0.0, 0.014, 0.02, 0.052, 1.50)[1];
     effCom = clamp(10.0 * (1.0 - (0.84 * pT + 0.16 * torqueStrain * (1.0 - 0.75 * bilat))), 0, 10);
   }
@@ -372,5 +551,69 @@ export function sweepMassThresholds(evalAtMassFn, minMassG = 60, maxMassG = 650,
     }
   }
   return { minMassG, maxMassG, sustainedLimitG, discomfortOnsetG };
+}
+
+/**
+ * Three-Compartment Controller (3CC-r) dynamic muscle fatigue & recovery simulator
+ * (Xia & Frey-Law 2008; Frey-Law et al. 2012 hand/grip F=0.0146, R=0.0022; Looft et al. 2018 r=30).
+ */
+export class ThreeCompartmentFatigueModel {
+  constructor({
+    fatigueRate = FATIGUE_3CC_F,
+    recoveryRate = FATIGUE_3CC_R,
+    restMultiplier = FATIGUE_3CC_REST_MULT,
+    ld = FATIGUE_3CC_LD,
+    lr = FATIGUE_3CC_LR,
+  } = {}) {
+    this.f = fatigueRate;
+    this.r = recoveryRate;
+    this.restMult = restMultiplier;
+    this.ld = ld;
+    this.lr = lr;
+    this.reset();
+  }
+
+  reset() {
+    this.ma = 0.0;
+    this.mr = 1.0;
+    this.mf = 0.0;
+    this.elapsedSec = 0.0;
+  }
+
+  step(targetMvcPct, dtSec) {
+    const dtTotal = Math.max(0.0, Number(dtSec) || 0.0);
+    const tl = clamp((Number(targetMvcPct) || 0.0) / 100.0, 0.0, 1.0);
+    if (dtTotal > 0.0) {
+      const nSub = Math.max(1, Math.ceil(dtTotal / 0.02));
+      const h = dtTotal / nSub;
+      const rEff = tl <= 0.015 ? this.r * this.restMult : this.r;
+      for (let i = 0; i < nSub; i++) {
+        const c = this.ma < tl
+          ? this.ld * Math.min(tl - this.ma, this.mr)
+          : this.lr * (tl - this.ma);
+        const dMa = c - this.f * this.ma;
+        const dMf = this.f * this.ma - rEff * this.mf;
+        const dMr = -c + rEff * this.mf;
+        this.ma = Math.max(0.0, this.ma + h * dMa);
+        this.mf = Math.max(0.0, this.mf + h * dMf);
+        this.mr = Math.max(0.0, this.mr + h * dMr);
+        const s = this.ma + this.mr + this.mf;
+        if (s > 1e-9) {
+          this.ma /= s;
+          this.mr /= s;
+          this.mf /= s;
+        }
+      }
+      this.elapsedSec += dtTotal;
+    }
+    return {
+      remainingCapacityPct: (1.0 - this.mf) * 100.0,
+      activePct: this.ma * 100.0,
+      fatiguedPct: this.mf * 100.0,
+      restingPct: this.mr * 100.0,
+      elapsedSec: this.elapsedSec,
+      exhausted: (1.0 - this.mf) < tl,
+    };
+  }
 }
 

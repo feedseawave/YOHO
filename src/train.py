@@ -57,75 +57,108 @@ def evaluate(
     all_targets: List[np.ndarray] = []
     all_mvc_p: List[np.ndarray] = []
     all_mvc_t: List[np.ndarray] = []
+    all_has_ergo: List[np.ndarray] = []
     all_has_com: List[np.ndarray] = []
     all_pres_pred: List[np.ndarray] = []
     all_pres_gt: List[np.ndarray] = []
-    total_loss = 0.0
-    total_batches = 0
+    all_pres_valid: List[np.ndarray] = []
+    total_loss_weighted = 0.0
+    total_samples = 0
     strain_err_sum = 0.0
+    ergo_count = 0
     joint2d_err_sum = 0.0
-    pos_count = 0
+    joint2d_vis_sum = 0.0
 
     amp_dtype = torch.bfloat16 if (use_amp and torch.cuda.is_bf16_supported()) else torch.float16
     for batch in tqdm(loader, desc="Validating", leave=False):
         batch = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
+        bsz = int(batch["image"].shape[0])
         with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
             out = model(batch["image"])
             losses = criterion(out, batch)
 
-        total_loss += float(losses["total"].item())
-        total_batches += 1
+        # Sample-weighted val_loss (prevents tail batch overweighting when drop_last=False)
+        total_loss_weighted += float(losses["total"].item()) * bsz
+        total_samples += bsz
 
-        pres_gt = batch.get("hand_presence", torch.ones(batch["scores"].shape[0], device=device))
+        pres_gt = batch.get("hand_presence", torch.ones(bsz, device=device)).float()
+        pres_valid = batch.get("presence_valid", torch.ones(bsz, device=device)).float()
         pos = pres_gt > 0.5
-        n_pos = int(pos.sum().item())
-        if n_pos > 0:
-            strain_err_sum += float(torch.abs(out["joint_strain"][pos] - batch["joint_strain"][pos]).mean(dim=-1).sum().item())
-            joint2d_err_sum += float(torch.abs(out["joints_2d"][pos] - batch["joints_2d"][pos]).mean(dim=(1, 2)).sum().item())
-            pos_count += n_pos
+        has_ergo = (batch.get("has_ergo_label", pres_gt).float() > 0.5) & pos
+        n_ergo = int(has_ergo.sum().item())
+        if n_ergo > 0:
+            strain_err_sum += float(
+                torch.abs(out["joint_strain"][has_ergo].float() - batch["joint_strain"][has_ergo].float())
+                .mean(dim=-1)
+                .sum()
+                .item()
+            )
+            ergo_count += n_ergo
+
+        # Strictly mask 2D keypoint MAE by joint_vis * pos_mask (identical to h100_train_v1.py)
+        jvis = batch.get("joint_vis", torch.ones((bsz, 21), device=device)).float() * pos.float().unsqueeze(1)
+        vis_sum = float(jvis.sum().item())
+        if vis_sum > 0.0:
+            err_2d = torch.abs(out["joints_2d"].float() - batch["joints_2d"].float()).mean(dim=-1)
+            joint2d_err_sum += float((err_2d * jvis).sum().item())
+            joint2d_vis_sum += vis_sum
 
         all_preds.append(out["scores"].float().cpu().numpy())
         all_targets.append(batch["scores"].float().cpu().numpy())
         all_mvc_p.append(out["muscle_mvc"].float().cpu().numpy())
         all_mvc_t.append(batch["muscle_mvc"].float().cpu().numpy())
+        all_has_ergo.append(has_ergo.float().cpu().numpy())
         if "has_com_label" in batch:
             all_has_com.append(batch["has_com_label"].float().cpu().numpy())
         all_pres_pred.append(out["hand_meta"][:, 0].float().cpu().numpy())
         all_pres_gt.append(pres_gt.float().cpu().numpy())
+        all_pres_valid.append(pres_valid.float().cpu().numpy())
 
     preds_np = np.concatenate(all_preds, axis=0)
     targets_np = np.concatenate(all_targets, axis=0)
     mvc_p_np = np.concatenate(all_mvc_p, axis=0)
     mvc_t_np = np.concatenate(all_mvc_t, axis=0)
+    has_ergo_np = np.concatenate(all_has_ergo, axis=0) > 0.5
     has_com_np = np.concatenate(all_has_com, axis=0) if all_has_com else None
     pres_pred_np = np.concatenate(all_pres_pred, axis=0)
     pres_gt_np = np.concatenate(all_pres_gt, axis=0)
+    pres_valid_np = np.concatenate(all_pres_valid, axis=0) > 0.5
 
     pos_mask = pres_gt_np >= 0.5
-    p_pos = preds_np[pos_mask]
-    t_pos = targets_np[pos_mask]
-    diff = p_pos - t_pos
+    p_ergo = preds_np[has_ergo_np]
+    t_ergo = targets_np[has_ergo_np]
+    diff = p_ergo - t_ergo
+
+    pres_acc = (
+        float(np.mean((pres_pred_np[pres_valid_np] >= 0.5) == pos_mask[pres_valid_np]))
+        if np.any(pres_valid_np)
+        else 0.0
+    )
+    ergo_coverage = float(np.sum(has_ergo_np) / max(int(np.sum(pos_mask)), 1))
 
     metrics: Dict[str, float] = {
-        "val_loss": total_loss / max(total_batches, 1),
-        "presence_acc": float(np.mean((pres_pred_np >= 0.5) == pos_mask)),
-        "overall_mae": float(np.mean(np.abs(diff[:, 0]))),
-        "overall_rmse": float(np.sqrt(np.mean(diff[:, 0] ** 2))),
-        "mvc_mae_pct": float(np.mean(np.abs(mvc_p_np[pos_mask] - mvc_t_np[pos_mask]))),
-        "strain_mae": strain_err_sum / max(pos_count, 1),
-        "joints_2d_mae": joint2d_err_sum / max(pos_count, 1),
+        "val_loss": total_loss_weighted / max(total_samples, 1),
+        "presence_acc": pres_acc,
+        "ergo_eval_coverage": round(ergo_coverage, 4),
+        "overall_mae": float(np.mean(np.abs(diff[:, 0]))) if len(diff) > 0 else 0.0,
+        "overall_rmse": float(np.sqrt(np.mean(diff[:, 0] ** 2))) if len(diff) > 0 else 0.0,
+        "mvc_mae_pct": float(np.mean(np.abs(mvc_p_np[has_ergo_np] - mvc_t_np[has_ergo_np]))) if len(diff) > 0 else 0.0,
+        "strain_mae": strain_err_sum / max(ergo_count, 1),
+        "joints_2d_mae": joint2d_err_sum / max(joint2d_vis_sum, 1.0),
     }
-    if np.std(p_pos[:, 0]) > 1e-6 and np.std(t_pos[:, 0]) > 1e-6:
-        metrics["overall_pearson_r"] = float(pearsonr(p_pos[:, 0], t_pos[:, 0]).statistic)
-        metrics["overall_spearman_rho"] = float(spearmanr(p_pos[:, 0], t_pos[:, 0]).statistic)
+    if len(p_ergo) > 1 and np.std(p_ergo[:, 0]) > 1e-6 and np.std(t_ergo[:, 0]) > 1e-6:
+        metrics["overall_pearson_r"] = float(pearsonr(p_ergo[:, 0], t_ergo[:, 0]).statistic)
+        metrics["overall_spearman_rho"] = float(spearmanr(p_ergo[:, 0], t_ergo[:, 0]).statistic)
     else:
         metrics["overall_pearson_r"] = 0.0
         metrics["overall_spearman_rho"] = 0.0
 
-    com_pos = has_com_np[pos_mask] if has_com_np is not None else None
-    for i, name in enumerate(SUBSCORE_NAMES[: p_pos.shape[1]]):
-        if name == "com_balance" and com_pos is not None and np.any(com_pos > 0.5):
-            metrics[f"mae_{name}"] = float(np.mean(np.abs(diff[com_pos > 0.5, i])))
+    com_ergo = has_com_np[has_ergo_np] if (has_com_np is not None and len(diff) > 0) else None
+    for i, name in enumerate(SUBSCORE_NAMES[: preds_np.shape[1]]):
+        if len(diff) == 0:
+            metrics[f"mae_{name}"] = 0.0
+        elif name == "com_balance" and com_ergo is not None and np.any(com_ergo > 0.5):
+            metrics[f"mae_{name}"] = float(np.mean(np.abs(diff[com_ergo > 0.5, i])))
         else:
             metrics[f"mae_{name}"] = float(np.mean(np.abs(diff[:, i])))
     return metrics

@@ -1,0 +1,87 @@
+{
+  "version": "v2.0.0",
+  "hardware": "Google Colab Tesla T4 High-RAM (FP16)",
+  "weights": {
+    "yoho_det.onnx": {
+      "bytes": 18360564,
+      "params": 4580000,
+      "sha256": "2e63fc82e71db9a0145f4c979b8342a9d8a5f6c2c4c348e5c554b6cba751ac00"
+    },
+    "yoho_det.safetensors": {
+      "bytes": 18508524,
+      "sha256": "f470ed0659fa999e8ce72b5937c29f79ef1ed51c8f901b3c573fb6e1181b4594"
+    },
+    "yoho_biomech.onnx": {
+      "bytes": 43454531,
+      "params": 10830000,
+      "sha256": "2aff7a584fb1f7649f8071a48c0edb712ad7bd7aabec31940febf21f58144f32"
+    },
+    "yoho_biomech.safetensors": {
+      "bytes": 43349240,
+      "sha256": "4615d114394d3c880f39d14fa7f9bc1a0ed1e6050cfdcb30eb4b8e580db79431"
+    }
+  },
+  "det_val": {
+    "val_loss": 1.1147,
+    "hand_precision": 0.8836,
+    "hand_recall": 0.6519,
+    "hand_f1": 0.7503,
+    "hand_ap50": 0.6429,
+    "device_precision": 0.8724,
+    "device_recall": 0.8164,
+    "device_f1": 0.8435,
+    "device_ap50": 0.8086,
+    "neg_refusal_rate": 0.9848
+  },
+  "freihand_unseen_test_8cam": {
+    "val_loss": 15.6723,
+    "joints_2d_mae": 0.0176,
+    "pa_mpjpe_mm": 7.85,
+    "presence_acc": 0.9997,
+    "ergo_eval_coverage": 1.0,
+    "overall_mae": 0.5925,
+    "mvc_mae_pct": 8.44,
+    "overall_pearson_r": 0.8963,
+    "overall_spearman_rho": 0.8964,
+    "mae_com_balance": 0.5815
+  },
+  "coco_wholebody_wild_val_clean": {
+    "val_loss": 14.5376,
+    "joints_2d_mae": 0.0395,
+    "pa_mpjpe_mm": 8.27,
+    "presence_acc": 0.9919,
+    "ergo_eval_coverage": 0.3778,
+    "overall_mae": 1.0865,
+    "mvc_mae_pct": 12.75,
+    "overall_pearson_r": 0.4359,
+    "overall_spearman_rho": 0.4248,
+    "mae_com_balance": 2.1829
+  },
+  "dexycb_s0_unseen_sequences_test": {
+    "split_note": "DexYCB-MV official S0 split (unseen grasp sequences across subjects, 4,000 occluded frames)",
+    "val_loss": 17.1436,
+    "joints_2d_mae": 0.0242,
+    "pa_mpjpe_mm": 7.22,
+    "presence_acc": 0.9998,
+    "ergo_eval_coverage": 1.0,
+    "contact_f1": 0.9248,
+    "contact_precision": 0.9165,
+    "contact_recall": 0.9332,
+    "gravity_pitch_mae_deg": 0.98,
+    "overall_mae": 0.7467,
+    "mvc_mae_pct": 11.13,
+    "overall_pearson_r": 0.4584,
+    "overall_spearman_rho": 0.4884,
+    "mae_com_balance": 0.0
+  },
+  "end_to_end_full_image_freihand_and_coco_neg": {
+    "n_positive_images": 500,
+    "n_negative_images": 100,
+    "end_to_end_hand_detection_rate": 1.0,
+    "open_world_neg_refusal_rate": 1.0,
+    "mean_pred_box_iou": 0.6093,
+    "palm_normalized_2d_epe": 0.1058,
+    "full_image_normalized_2d_mae": 0.013,
+    "mean_pixel_2d_epe": 4.57
+  }
+}
