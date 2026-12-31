@@ -114,6 +114,11 @@ const comVal = document.getElementById("comVal");
 const pitchSlider = document.getElementById("pitchSlider");
 const pitchVal = document.getElementById("pitchVal");
 const pitchPresets = document.getElementById("pitchPresets");
+const pitchPhoneGroup = document.getElementById("pitchPhoneGroup");
+const pitchPalmArc = document.getElementById("pitchPalmArc");
+const pitchDropArrow = document.getElementById("pitchDropArrow");
+const pitchModeBadge = document.getElementById("pitchModeBadge");
+const pitchPhysDesc = document.getElementById("pitchPhysDesc");
 const fatigueBlock = document.getElementById("fatigueBlock");
 const fatigueModeTag = document.getElementById("fatigueModeTag");
 const fatigueCapacityVal = document.getElementById("fatigueCapacityVal");
@@ -1068,6 +1073,13 @@ function evaluateStateAtMass(srcCanvas, rawHands, devices, massG, comShiftRatio,
     strain[0] = Math.max(strain[0], 0.85 * torqueStrain);
     strain[17] = Math.max(strain[17], 0.75 * torqueStrain);
     strain[20] = Math.max(strain[20], 0.70 * torqueStrain);
+    if (pitchDeg < 0 && mech.requiredGripForceN > 2.0) {
+      const antiDropStrain = clamp((mech.requiredGripForceN - 2.0) / 8.5, 0, 1);
+      strain[3] = Math.max(strain[3], 0.78 * antiDropStrain);
+      strain[4] = Math.max(strain[4], 0.82 * antiDropStrain);
+      strain[6] = Math.max(strain[6], 0.72 * antiDropStrain);
+      strain[10] = Math.max(strain[10], 0.70 * antiDropStrain);
+    }
     const maxJointStrain = Math.max(...strain);
 
     const risk = assessDiscomfortRisk({
@@ -1209,7 +1221,7 @@ function solveAndRenderFromState() {
   }
   const cur = evaluateStateAtMass(srcCanvas, rawHands, devices, massG, comShiftRatio, pitchDeg);
   updateMassThresholdBar(sweep, massG, cur.risk);
-  drawOverlay(srcCanvas, cur.solvedHands, cur.comOverlay, true);
+  drawOverlay(srcCanvas, cur.solvedHands, cur.comOverlay, true, pitchDeg);
 
   if (isLiveWebcam) {
     renderLiveFatigueState(cur.mechanics.peakMvcPct, true);
@@ -1293,7 +1305,67 @@ function drawDeviceCom(ctx, comOverlay, scale) {
   ctx.restore();
 }
 
-function drawOverlay(srcCanvas, handResults, comOverlay, skeletonVisible) {
+function drawPitchCanvasHud(ctx, w, h, pitchDeg, scale) {
+  const s = clamp(scale, 0.85, 1.55);
+  const pad = Math.round(10 * s);
+  const bw = Math.round(126 * s);
+  const bh = Math.round(44 * s);
+  const x0 = pad;
+  const y0 = Math.max(pad, h - bh - pad);
+
+  ctx.save();
+  ctx.fillStyle = "rgba(15, 23, 42, 0.82)";
+  if (ctx.roundRect) {
+    ctx.beginPath();
+    ctx.roundRect(x0, y0, bw, bh, 7 * s);
+    ctx.fill();
+  } else {
+    ctx.fillRect(x0, y0, bw, bh);
+  }
+  ctx.strokeStyle = pitchDeg < 0 ? "rgba(248, 113, 113, 0.65)" : "rgba(56, 189, 248, 0.45)";
+  ctx.lineWidth = Math.max(1, 1.1 * s);
+  ctx.stroke();
+
+  // Mini side-view rotating phone (cyan = screen face)
+  const cx = x0 + 22 * s;
+  const cy = y0 + 22 * s;
+  const rotDeg = pitchDeg >= 0 ? -pitchDeg : -(180 + pitchDeg);
+  ctx.save();
+  ctx.translate(cx, cy);
+  ctx.rotate((rotDeg * Math.PI) / 180);
+  ctx.fillStyle = "#e2e8f0";
+  ctx.fillRect(-10 * s, -2.2 * s, 20 * s, 4.4 * s);
+  ctx.fillStyle = "#38bdf8";
+  ctx.fillRect(-8.5 * s, -2.6 * s, 17 * s, 1.8 * s);
+  ctx.restore();
+
+  // Mini downward gravity arrow g
+  const gx = x0 + 42 * s;
+  const gy1 = y0 + 10 * s;
+  const gy2 = y0 + 33 * s;
+  ctx.strokeStyle = pitchDeg < 0 ? "#f87171" : "#94a3b8";
+  ctx.lineWidth = Math.max(1.2, 1.4 * s);
+  ctx.beginPath();
+  ctx.moveTo(gx, gy1);
+  ctx.lineTo(gx, gy2);
+  ctx.moveTo(gx - 2.6 * s, gy2 - 3.2 * s);
+  ctx.lineTo(gx, gy2);
+  ctx.lineTo(gx + 2.6 * s, gy2 - 3.2 * s);
+  ctx.stroke();
+
+  // Text readout
+  const signStr = pitchDeg > 0 ? `+${pitchDeg}°` : `${pitchDeg}°`;
+  const subTxt = pitchDeg < 0 ? "Face-down" : (pitchDeg >= 78 ? "Upright" : (pitchDeg <= 28 ? "Palm tray" : "Seated"));
+  ctx.fillStyle = "#ffffff";
+  ctx.font = `700 ${Math.round(11.5 * s)}px ui-monospace, monospace`;
+  ctx.fillText(`TILT ${signStr}`, x0 + 50 * s, y0 + 19 * s);
+  ctx.fillStyle = pitchDeg < 0 ? "#fca5a5" : "#93c5fd";
+  ctx.font = `600 ${Math.round(10 * s)}px Inter, ui-sans-serif, sans-serif`;
+  ctx.fillText(subTxt, x0 + 50 * s, y0 + 33 * s);
+  ctx.restore();
+}
+
+function drawOverlay(srcCanvas, handResults, comOverlay, skeletonVisible, pitchDeg = DEFAULT_PITCH_DEG) {
   const w = srcCanvas.width;
   const h = srcCanvas.height;
 
@@ -1365,6 +1437,7 @@ function drawOverlay(srcCanvas, handResults, comOverlay, skeletonVisible) {
         ctx.fill();
       }
     }
+    drawPitchCanvasHud(ctx, w, h, pitchDeg, scale);
   }
 
   lastAnnotatedCanvas = document.createElement("canvas");
@@ -1718,7 +1791,7 @@ async function startWebcam() {
             const comShiftRatio = Number(comSlider.value || 0) / 100.0;
             const pitchDeg = Number(pitchSlider.value ?? DEFAULT_PITCH_DEG);
             const cur = evaluateStateAtMass(liveFrameCanvas, res.rawHands, res.devices, massG, comShiftRatio, pitchDeg);
-            drawOverlay(liveFrameCanvas, cur.solvedHands, cur.comOverlay, true);
+            drawOverlay(liveFrameCanvas, cur.solvedHands, cur.comOverlay, true, pitchDeg);
           }
         } catch (err) {
           console.error("[YOHO] Webcam inference error:", err);
@@ -1788,8 +1861,43 @@ comSlider.addEventListener("input", () => {
   comVal.textContent = v === 0 ? "0% (uniform)" : (v > 0 ? `+${v}% (top-heavy)` : `${v}% (bottom)`);
   solveAndRenderFromState();
 });
+function updatePitchDiagram(val) {
+  const p = Number(val);
+  // Screen stripe is on top edge at 0 deg: rot = -p for p>=0 (up-facing), -(180+p) for p<0 (down-facing overhead)
+  const rotDeg = p >= 0 ? -p : -(180 + p);
+  if (pitchPhoneGroup) {
+    pitchPhoneGroup.setAttribute("transform", `translate(30 27) rotate(${rotDeg})`);
+  }
+  if (pitchPalmArc) {
+    pitchPalmArc.setAttribute("opacity", p >= 0 ? String(clamp(1.0 - p / 115.0, 0.25, 1.0)) : "0");
+  }
+  if (pitchDropArrow) {
+    pitchDropArrow.setAttribute("opacity", p < 0 ? "1" : "0");
+  }
+  if (pitchModeBadge && pitchPhysDesc) {
+    if (p < 0) {
+      pitchModeBadge.textContent = "Zero palm tray · anti-drop surge";
+      pitchModeBadge.className = "pitch-mode-tag supine";
+      pitchPhysDesc.textContent = "Screen faces down (lying overhead): gravity pulls device straight out of fingers, spiking thumb & flexor pinch.";
+    } else if (p <= 25) {
+      pitchModeBadge.textContent = "Passive palm tray";
+      pitchModeBadge.className = "pitch-mode-tag support";
+      pitchPhysDesc.textContent = "Screen faces up: palm passively cradles weight with minimal slip force, while CoM overhang still drives wrist torque.";
+    } else if (p >= 78) {
+      pitchModeBadge.textContent = "Vertical shear + pinky shelf";
+      pitchModeBadge.className = "pitch-mode-tag upright";
+      pitchPhysDesc.textContent = "Screen upright: full gravity pulls straight down onto finger friction and bottom pinky support.";
+    } else {
+      pitchModeBadge.textContent = "Palm + friction balance";
+      pitchModeBadge.className = "pitch-mode-tag support";
+      pitchPhysDesc.textContent = "Seated tilt: weight splits between passive palm support and active finger friction.";
+    }
+  }
+}
+
 function syncPitchPresetStyles(val) {
   pitchVal.textContent = formatPitchLabel(val);
+  updatePitchDiagram(val);
   pitchPresets.querySelectorAll(".preset-chip").forEach((btn) => {
     btn.classList.toggle("active", Number(btn.dataset.pitch) === Number(val));
   });
@@ -1933,6 +2041,7 @@ saveBtn.addEventListener("click", () => {
 });
 
 populateExamples();
+syncPitchPresetStyles(pitchSlider.value ?? DEFAULT_PITCH_DEG);
 initAllModels().catch((err) => {
   console.error("[YOHO] Boot error:", err);
   updateHud({ state: "error" });

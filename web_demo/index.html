@@ -10,7 +10,7 @@
   />
   <title>YOHO — Musculoskeletal Grasp Mechanics</title>
   <meta name="description" content="100% Pure-ONNX WebGPU & WASM client-side 39-muscle MyoHand %MVC recruitment, Newtonian tipping torque (N·m), live webcam tracking, and mass-discomfort threshold sweep." />
-  <link rel="stylesheet" href="style.css?v=2.0.0" />
+  <link rel="stylesheet" href="style.css?v=2.0.1" />
   <script
     src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.21.0/dist/ort.webgpu.min.js"
     integrity="sha384-8yB7cgdjPWHEwbXDOCkpKwoc5reLzhgb5d/x1SjOP2u3/ISOWaSkqZkLs7lzP3ND"
@@ -168,10 +168,33 @@
 
             <div class="phys-ctrl phys-ctrl-wide phys-ctrl-divider">
               <div class="phys-ctrl-head">
-                <label for="pitchSlider">3D gravity pitch (viewing tilt &amp; posture)</label>
+                <label for="pitchSlider">Holding angle vs. gravity (side-view tilt)</label>
                 <span class="phys-val" id="pitchVal">+55&deg; (Seated)</span>
               </div>
               <input type="range" id="pitchSlider" min="-75" max="90" step="5" value="55" />
+              <div class="pitch-viz-row">
+                <div class="pitch-svg-box">
+                  <svg id="pitchDiagramSvg" viewBox="0 0 84 56" width="84" height="56" aria-hidden="true">
+                    <line x1="6" y1="49" x2="54" y2="49" stroke="#cbd5e1" stroke-width="1.2" stroke-dasharray="2.5 2.5" />
+                    <path id="pitchPalmArc" d="M 19 42 Q 30 47 41 42" fill="none" stroke="#16a34a" stroke-width="2" stroke-linecap="round" />
+                    <g id="pitchPhoneGroup" transform="translate(30 27) rotate(-55)">
+                      <rect x="-15" y="-3.5" width="30" height="7" rx="2.2" fill="#1e293b" />
+                      <line x1="-12" y1="-3.2" x2="12" y2="-3.2" stroke="#38bdf8" stroke-width="2.2" stroke-linecap="round" />
+                    </g>
+                    <g id="pitchDropArrow" opacity="0">
+                      <line x1="30" y1="36" x2="30" y2="49" stroke="#dc2626" stroke-width="1.8" stroke-linecap="round" />
+                      <polyline points="26.5,45.5 30,49.5 33.5,45.5" fill="none" stroke="#dc2626" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+                    </g>
+                    <line x1="66" y1="11" x2="66" y2="42" stroke="#94a3b8" stroke-width="1.6" stroke-linecap="round" />
+                    <polyline points="62.5,38 66,42.5 69.5,38" fill="none" stroke="#94a3b8" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+                    <text x="73" y="30" font-family="ui-monospace, monospace" font-size="11" font-weight="700" fill="#64748b">g</text>
+                  </svg>
+                </div>
+                <div class="pitch-viz-copy">
+                  <span class="pitch-mode-tag support" id="pitchModeBadge">Palm + friction</span>
+                  <span class="pitch-phys-desc" id="pitchPhysDesc">Seated tilt: palm partially supports weight while fingers resist downward slide.</span>
+                </div>
+              </div>
               <div class="mass-presets" id="pitchPresets">
                 <button type="button" class="preset-chip" data-pitch="15">Desk Flat 15&deg;</button>
                 <button type="button" class="preset-chip active" data-pitch="55">Seated 55&deg;</button>
@@ -351,6 +374,6 @@
     </footer>
   </div>
 
-  <script type="module" src="app.js?v=2.0.0"></script>
+  <script type="module" src="app.js?v=2.0.1"></script>
 </body>
 </html>
